@@ -42,7 +42,7 @@ from gpu4pyscf.scf.jk import _VHFOpt
 from gpu4pyscf.mp import dfmp2_rdm, dfmp2_addons
 
 
-def get_grad_ns(intopt, mo_coeff, act, vir, gam, gamma, verbose=None):
+def get_grad_ns(intopt, mo_coeff, act, vir, gam, batch_size, gamma, verbose=None):
     '''Derivatives of the PT2 energy through the Coulomb integrals,
 
         4 sum Gamma^P_{mu nu} d(mu nu|P) - 2 sum gamma_PQ d(P|Q),
@@ -52,7 +52,8 @@ def get_grad_ns(intopt, mo_coeff, act, vir, gam, gamma, verbose=None):
     Args:
         intopt : Int3c2eOpt of the AO and the auxiliary basis
         act, vir : indices of the active occupied and the virtual orbitals
-        gam, gamma : the intermediates of dfmp2_rdm.kernel(with_gamma=True)
+        gam, batch_size, gamma : the intermediates gam, aux_batch_size and
+            gamma of dfmp2_rdm.kernel(with_gamma=True)
 
     Returns:
         An array of shape (natm, 3)
@@ -61,7 +62,7 @@ def get_grad_ns(intopt, mo_coeff, act, vir, gam, gamma, verbose=None):
     auxmol = intopt.auxmol
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
-    nact, nvir, naux = gam.shape
+    nact, nvir, naux_cart = gam.shape
     mo_coeff = mol.apply_C_dot(cp.asarray(mo_coeff), axis=0)
     c_act = cp.asarray(mo_coeff[:,act], order='C')
     c_vir = cp.asarray(mo_coeff[:,vir], order='C')
@@ -69,33 +70,21 @@ def get_grad_ns(intopt, mo_coeff, act, vir, gam, gamma, verbose=None):
     pair_addresses = intopt.pair_and_diag_indices(cart=True, original_ao_order=False)[0]
     i_addr, j_addr = divmod(pair_addresses, nao)
     pair_addresses_t = j_addr * nao + i_addr
-    nao_pair = len(pair_addresses)
-    naux_cart = auxmol.nao
+    log.debug1('get_grad_ns: nao_pair=%d naux=%d batch_size=%d',
+               len(pair_addresses), naux_cart, batch_size)
 
-    gam_cart = auxmol.apply_C_dot(gam.reshape(nact*nvir, naux), axis=1)
-    mem_avail = get_avail_mem() - gam_cart.nbytes
-    unit = 2 * nao_pair + nao * (nao + nact)
-    batch_size = max(1, min(naux_cart, int(mem_avail*.5 / (8*unit))))
-    aux_sorting = intopt.int3c2e_evaluator(
-        aux_batch_size=batch_size, reorder_aux=True, cart=True)[1]
-    gam_sorted = cp.empty_like(gam_cart)
-    gam_sorted[:,aux_sorting] = gam_cart
-    gam_cart = None
-    gam_sorted = gam_sorted.reshape(nact, nvir, naux_cart)
-    log.debug1('get_grad_ns: nao_pair=%d naux=%d batch_size=%d', nao_pair, naux_cart, batch_size)
-
-    buf = cp.empty(nao * batch_size * max(nao, nact))
+    buf = cp.empty(nact * nao * batch_size)
     def get_dm_block(p0, p1, out):
         # D = 2 (Gamma + Gamma^T) for the symmetric density of _int3c2e_ip1_per_atom
         dk = p1 - p0
-        tmp = contract('va,iaP->ivP', c_vir, gam_sorted[:,:,p0:p1],
+        tmp = contract('va,iaP->ivP', c_vir, gam[:,:,p0:p1],
                        out=ndarray((nact, nao, dk), buffer=buf))
         tmp = contract('ui,ivP->uvP', c_act, tmp, alpha=2.)
         tmp = tmp.reshape(nao*nao, dk)
         cp.take(tmp, pair_addresses, axis=0, out=out)
         out += tmp[pair_addresses_t]
     de_ao, de_aux = _int3c2e_ip1_per_atom(intopt, get_dm_block, batch_size)
-    gam_sorted = buf = None
+    buf = None
     t0 = log.timer_debug1('get_grad_ns: int3c2e_ip1', *t0)
 
     de_2c = int2c2e_ip1_per_atom(auxmol, auxmol.apply_C_mat_CT(gamma))
@@ -122,7 +111,8 @@ def grad_elec(mp_grad, verbose=None):
     masks = dfmp2_addons.mo_splitter_restricted(mp)
     act = np.where(masks[1])[0]
     vir = np.where(masks[2])[0]
-    de = get_grad_ns(intopt, mp.mo_coeff, act, vir, inter.pop('gam'), inter.pop('gamma'), log)
+    de = get_grad_ns(intopt, mp.mo_coeff, act, vir, inter.pop('gam'),
+                     inter.pop('aux_batch_size'), inter.pop('gamma'), log)
     t1 = log.timer('DF-MP2 gradients: Coulomb integral derivatives', *t1)
 
     p, w = dfmp2_rdm.relaxed_densities(
