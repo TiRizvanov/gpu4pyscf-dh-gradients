@@ -31,7 +31,7 @@ import cupyx.scipy.linalg
 from pyscf import lib
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import load_library
-from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem
+from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, ndarray
 from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt
 from gpu4pyscf.mp import dfmp2_addons
 
@@ -144,7 +144,7 @@ def get_y(intopt, mo_coeff, act, vir, gam, verbose=None):
     gam = None
 
     mem_avail = get_avail_mem() - gam_cart.nbytes
-    unit = nao_pair + nao * (nao + nact + nvir)
+    unit = nao_pair + nao * (nao + nact)
     batch_size = max(1, min(naux_cart, int(mem_avail*.5 / (8*unit))))
     eval_j3c, aux_sorting, _, aux_offsets = intopt.int3c2e_evaluator(
         aux_batch_size=batch_size, reorder_aux=True, cart=True)
@@ -159,8 +159,7 @@ def get_y(intopt, mo_coeff, act, vir, gam, verbose=None):
     z = cp.zeros((nao, nvir))
     buf = cp.empty(nao_pair * batch_size)
     j3c_full = cp.zeros((nao, nao, batch_size))
-    g_vir = cp.empty(nao * batch_size * nact)
-    g_act = cp.empty(nao * batch_size * nvir)
+    buf1 = cp.empty(nao * batch_size * nact)
     for kbatch in range(len(aux_offsets) - 1):
         p0, p1 = aux_offsets[kbatch], aux_offsets[kbatch+1]
         dk = p1 - p0
@@ -169,11 +168,14 @@ def get_y(intopt, mo_coeff, act, vir, gam, verbose=None):
         j3c[j_addr,i_addr] = j3c[i_addr,j_addr] = compressed
         j3c = cp.ascontiguousarray(j3c).reshape(nao, nao*dk)
         gam_k = gam_sorted[:,:,p0:p1]
-        # g_vir[nu,P,i] = sum_a C_nu,a Gamma^P_ia, g_act[nu,P,a] = sum_i C_nu,i Gamma^P_ia
-        tmp = contract('va,iaP->vPi', c_vir, gam_k, out=g_vir[:nao*dk*nact].reshape(nao, dk, nact))
-        x += j3c.dot(tmp.reshape(nao*dk, nact))
-        tmp = contract('vi,iaP->vPa', c_act, gam_k, out=g_act[:nao*dk*nvir].reshape(nao, dk, nvir))
-        z += j3c.dot(tmp.reshape(nao*dk, nvir))
+        # X_mu,i = sum_nu,P (mu nu|P) g[nu,P,i] with g[nu,P,i] = sum_a C_nu,a Gamma^P_ia
+        g = contract('va,iaP->vPi', c_vir, gam_k, out=ndarray((nao, dk, nact), buffer=buf1))
+        x += j3c.dot(g.reshape(nao*dk, nact))
+        # Z_mu,a = sum_i,P (mu i|P) Gamma^P_ia: the occupied index first keeps
+        # the product with the pair index at nao^2 nact instead of nao^2 nvir
+        h = contract('uvP,vi->uiP', j3c.reshape(nao, nao, dk), c_act,
+                     out=ndarray((nao, nact, dk), buffer=buf1))
+        z += contract('uiP,iaP->ua', h, gam_k)
     log.timer_debug1('get_y', *t0)
     y_occ = mo_coeff.T.dot(x) * 4
     y_vir = mo_coeff.T.dot(z) * 4
@@ -181,9 +183,11 @@ def get_y(intopt, mo_coeff, act, vir, gam, verbose=None):
 
 
 def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
-           with_y=True, verbose=None):
+           with_y=True, intopt=None, verbose=None):
     '''PT2 energy components, unrelaxed density blocks and, with with_y, the
     orbital derivatives of the energy.
+
+    intopt is an Int3c2eOpt of mp.mol and mp.auxmol to reuse, built if None.
 
     Returns:
         A dict with e_os, e_ss, p_occ (nact, nact), p_vir (nvir, nvir) and,
@@ -206,7 +210,8 @@ def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
     nact = len(act)
     nvir = len(vir)
 
-    intopt = Int3c2eOpt(mol, mp.auxmol).build()
+    if intopt is None:
+        intopt = Int3c2eOpt(mol, mp.auxmol).build()
     j2c = dfmp2_addons.get_j2c_bdiv(intopt)
     j2c_decomp = dfmp2_addons.get_j2c_decomp_gpu(mp, j2c, alg=mp.j2c_decomp_alg, log=log)
     j2c = None
