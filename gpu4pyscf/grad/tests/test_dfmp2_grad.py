@@ -16,6 +16,7 @@ import unittest
 import numpy as np
 import cupy as cp
 import pyscf
+from pyscf import lib
 from pyscf.mp import dfmp2_native
 from gpu4pyscf import scf
 from gpu4pyscf.mp import dfmp2
@@ -116,6 +117,12 @@ class KnownValues(unittest.TestCase):
                 ref = 2 * np.asarray(df_tdrhf_grad._jk_energies_per_atom(
                     opt, [[p_ao, dm0]], [j_factor], [k_factor], sum_results=True))
                 de = dfmp2_grad._df_jk_pair_per_atom(mf, p_ao, j_factor, k_factor)
+                assert abs(de - ref).max() < 1e-10
+                # little GPU memory: blocks of occupied orbitals, one auxiliary
+                # function per batch
+                naux, nao = mf.with_df.auxmol.nao, mol1.nao
+                with lib.temporary_env(dfmp2_grad, get_avail_mem=lambda: 8 * naux * (naux + 2 * nao)):
+                    de = dfmp2_grad._df_jk_pair_per_atom(mf, p_ao, j_factor, k_factor)
                 assert abs(de - ref).max() < 1e-10
 
     def test_grad_df_reference(self):

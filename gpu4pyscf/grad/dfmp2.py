@@ -187,32 +187,21 @@ def _df_jk_pair_per_atom(mf, p_ao, j_factor=1., k_factor=1., verbose=None):
     i_addr, j_addr = divmod(pair_addresses, nao)
     nao_pair = len(pair_addresses)
 
+    # The exchange part is a sum over occupied orbitals, so A is formed for a
+    # block of them at a time (one block unless naux nao nocc is too large).
     # Buffers are allocated once: per auxiliary function the integral pass
-    # needs nao_pair + nao^2, the derivative pass nao_pair + 2 nao^2 + nao nocc
-    mem_avail = get_avail_mem() - (naux * nao * nocc + naux * naux) * 8
-    unit = nao_pair + 2 * nao * nao + nao * nocc
-    batch_size = max(1, min(naux, int(mem_avail*.4 / (8*unit))))
+    # needs nao_pair + nao^2, the derivative pass nao_pair + 2 nao^2 + nao nocc_blk
+    mem_avail = get_avail_mem() - naux * naux * 8
+    nocc_blk = int(max(1, min(nocc, mem_avail * .3 / (8 * naux * nao))))
+    mem_avail -= naux * nao * nocc_blk * 8
+    unit = nao_pair + 2 * nao * nao + nao * nocc_blk
+    # a batch holds at least one shell of the highest angular momentum
+    laux = auxmol.uniq_l_ctr[:,0].max()
+    batch_size = max((laux+1)*(laux+2)//2, min(naux, int(mem_avail*.4 / (8*unit))))
     eval_j3c, aux_sorting, _, aux_offsets = opt.int3c2e_evaluator(
         aux_batch_size=batch_size, reorder_aux=True, cart=True)
-    log.debug1('_df_jk_pair_per_atom: nao_pair=%d naux=%d nocc=%d batch_size=%d',
-               nao_pair, naux, nocc, batch_size)
-
-    # A[P,mu,i], and (P|P_dens), (P|D0) for the Coulomb part
-    a3 = cp.empty((naux, nao, nocc))
-    jvec = cp.empty((2, naux))
-    dms = cp.stack([p, d0]).reshape(2, nao*nao)
-    buf = cp.empty(nao_pair * batch_size)
-    buf1 = cp.empty(nao * nao * batch_size)
-    for kbatch in range(len(aux_offsets) - 1):
-        p0, p1 = aux_offsets[kbatch], aux_offsets[kbatch+1]
-        compressed = eval_j3c(aux_batch_id=kbatch, out=buf)
-        j3c = ndarray((nao, nao, p1-p0), buffer=buf1)
-        j3c[:] = 0.
-        j3c[j_addr,i_addr] = j3c[i_addr,j_addr] = compressed
-        contract('uvP,vi->Pui', j3c, l0, out=a3[p0:p1])
-        jvec[:,p0:p1] = dms.dot(j3c.reshape(nao*nao, p1-p0))
-    buf = buf1 = j3c = compressed = dms = None
-    t0 = log.timer_debug1('_df_jk_pair_per_atom: A', *t0)
+    log.debug1('_df_jk_pair_per_atom: nao_pair=%d naux=%d nocc=%d nocc_blk=%d batch_size=%d',
+               nao_pair, naux, nocc, nocc_blk, batch_size)
 
     # M = (P|Q)^-1 of the user auxiliary basis; the integral layout is the
     # sorted Cartesian basis permuted by aux_sorting
@@ -222,33 +211,60 @@ def _df_jk_pair_per_atom(mf, p_ao, j_factor=1., k_factor=1., verbose=None):
     def apply_metric(x):
         x = auxmol.CT_dot_mat(x[aux_sorting])
         return auxmol.C_dot_mat(metric_solve(x, overwrite=True))
-    jvec[:,aux_sorting] = apply_metric(jvec.T).T
-    a3 = a3.reshape(naux, nao*nocc)
-    blksize = max(1, int(2e8 / (8 * naux)))
-    for c0, c1 in lib.prange(0, nao*nocc, blksize):
-        a3[aux_sorting,c0:c1] = apply_metric(a3[:,c0:c1])
-    t0 = log.timer_debug1('_df_jk_pair_per_atom: metric', *t0)
 
-    w_k = cp.empty((naux, naux))
-    buf = cp.empty(batch_size * nao * nocc)
+    a3_buf = cp.empty(naux * nao * nocc_blk)
+    buf = cp.empty(nao_pair * batch_size)
     buf1 = cp.empty(nao * nao * batch_size)
     buf2 = cp.empty(nao * nao * batch_size)
-    def get_dm_block(p0, p1, out):
-        # D^P = j ((M b)_P P + (M a)_P D0) - k sym(sum_i (P Abar^P)_{mu i} L0_{nu i})
-        dk = p1 - p0
-        pa = contract('uv,Pvi->Pui', p, a3[p0:p1].reshape(dk, nao, nocc),
-                      out=ndarray((dk, nao, nocc), buffer=buf))
-        # the two-center weights of the exchange part, sum_i Abar^R_i^T P Abar^S_i
-        w_k[:,p0:p1] = a3.dot(pa.reshape(dk, nao*nocc).T)
-        k3 = contract('Pui,vi->uvP', pa, l0, alpha=-.5*k_factor,
-                      out=ndarray((nao, nao, dk), buffer=buf1))
-        dm = cp.add(k3, k3.transpose(1,0,2), out=ndarray((nao, nao, dk), buffer=buf2))
-        contract('uv,P->uvP', p, j_factor * jvec[1,p0:p1], beta=1., out=dm)
-        contract('uv,P->uvP', d0, j_factor * jvec[0,p0:p1], beta=1., out=dm)
-        cp.take(dm.reshape(nao*nao, dk), pair_addresses, axis=0, out=out)
-    de_ao, de_aux = _int3c2e_ip1_per_atom(opt, get_dm_block, batch_size)
-    a3 = buf = buf1 = buf2 = None
-    t0 = log.timer_debug1('_df_jk_pair_per_atom: int3c2e_ip1', *t0)
+    buf3 = cp.empty(batch_size * nao * nocc_blk)
+    w_k = cp.zeros((naux, naux))
+    de = 0
+    jvec = None
+    for i0, i1 in lib.prange(0, nocc, nocc_blk):
+        l0_blk = cp.ascontiguousarray(l0[:,i0:i1])
+        nb = i1 - i0
+        with_j = jvec is None
+        # A[P,mu,i] and, with the first block, (P|P_dens), (P|D0) for the Coulomb part
+        a3 = ndarray((naux, nao, nb), buffer=a3_buf)
+        if with_j:
+            jvec = cp.empty((2, naux))
+            dms = cp.stack([p, d0]).reshape(2, nao*nao)
+        for kbatch in range(len(aux_offsets) - 1):
+            p0, p1 = aux_offsets[kbatch], aux_offsets[kbatch+1]
+            compressed = eval_j3c(aux_batch_id=kbatch, out=buf)
+            j3c = ndarray((nao, nao, p1-p0), buffer=buf1)
+            j3c[:] = 0.
+            j3c[j_addr,i_addr] = j3c[i_addr,j_addr] = compressed
+            contract('uvP,vi->Pui', j3c, l0_blk, out=a3[p0:p1])
+            if with_j:
+                jvec[:,p0:p1] = dms.dot(j3c.reshape(nao*nao, p1-p0))
+        j3c = compressed = dms = None
+        if with_j:
+            jvec[:,aux_sorting] = apply_metric(jvec.T).T
+        a3 = a3.reshape(naux, nao*nb)
+        blksize = max(1, int(2e8 / (8 * naux)))
+        for c0, c1 in lib.prange(0, nao*nb, blksize):
+            a3[aux_sorting,c0:c1] = apply_metric(a3[:,c0:c1])
+        t0 = log.timer_debug1('_df_jk_pair_per_atom: A', *t0)
+
+        def get_dm_block(p0, p1, out):
+            # D^P = j ((M b)_P P + (M a)_P D0) - k sym(sum_i (P Abar^P)_{mu i} L0_{nu i})
+            dk = p1 - p0
+            pa = contract('uv,Pvi->Pui', p, a3[p0:p1].reshape(dk, nao, nb),
+                          out=ndarray((dk, nao, nb), buffer=buf3))
+            # the two-center weights of the exchange part, sum_i Abar^R_i^T P Abar^S_i
+            w_k[:,p0:p1] += a3.dot(pa.reshape(dk, nao*nb).T)
+            k3 = contract('Pui,vi->uvP', pa, l0_blk, alpha=-.5*k_factor,
+                          out=ndarray((nao, nao, dk), buffer=buf1))
+            dm = cp.add(k3, k3.transpose(1,0,2), out=ndarray((nao, nao, dk), buffer=buf2))
+            if with_j:
+                contract('uv,P->uvP', p, j_factor * jvec[1,p0:p1], beta=1., out=dm)
+                contract('uv,P->uvP', d0, j_factor * jvec[0,p0:p1], beta=1., out=dm)
+            cp.take(dm.reshape(nao*nao, dk), pair_addresses, axis=0, out=out)
+        de_ao, de_aux = _int3c2e_ip1_per_atom(opt, get_dm_block, batch_size)
+        de += de_ao + de_aux
+        t0 = log.timer_debug1('_df_jk_pair_per_atom: int3c2e_ip1', *t0)
+    a3 = a3_buf = buf = buf1 = buf2 = buf3 = None
 
     # sum_RS (R|S)^A W_RS with W = -j sym((M a)(M b)^T) + (k/2) W_k
     w = jvec[0][:,None] * jvec[1]
@@ -257,7 +273,7 @@ def _df_jk_pair_per_atom(mf, p_ao, j_factor=1., k_factor=1., verbose=None):
     de_2c = int2c2e_ip1_per_atom(auxmol, w)
     log.timer_debug1('_df_jk_pair_per_atom: int2c2e_ip1', *t0)
     # int2c2e_ip1_per_atom gives the derivatives of (1/2) sum W_RS (R|S)
-    return (de_ao + de_aux).get() + 2 * cp.asnumpy(de_2c)
+    return de.get() + 2 * cp.asnumpy(de_2c)
 
 
 class Gradients(rhf_grad.GradientsBase):
