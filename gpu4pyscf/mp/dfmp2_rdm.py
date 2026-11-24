@@ -34,6 +34,7 @@ from gpu4pyscf.lib.utils import load_library
 from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, ndarray
 from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt
 from gpu4pyscf.mp import dfmp2_addons
+from gpu4pyscf.scf import cphf
 
 libmp = load_library('libmp')
 
@@ -212,7 +213,7 @@ def get_y(intopt, mo_coeff, act, vir, gam, batch_size, verbose=None):
 
 
 def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
-           with_y=True, intopt=None, verbose=None):
+           with_y=True, with_gamma=False, intopt=None, verbose=None):
     '''PT2 energy components, unrelaxed density blocks and, with with_y, the
     orbital derivatives of the energy.
 
@@ -220,7 +221,11 @@ def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
 
     Returns:
         A dict with e_os, e_ss, p_occ (nact, nact), p_vir (nvir, nvir) and,
-        with with_y, y_occ (nmo, nact) and y_vir (nmo, nvir).
+        with with_y, y_occ (nmo, nact) and y_vir (nmo, nvir). with_gamma
+        adds the intermediates of the integral derivatives: gam and
+        aux_batch_size, Gamma^P_ia = sum_Q (L^-T)_PQ gh[i,a,Q] in the layout
+        of sort_gamma, and gamma (naux, naux), gamma_PQ =
+        sum_ia Gamma^P_ia (L^-T B)^Q_ia, symmetrized.
     '''
     log = logger.new_logger(mp, verbose)
     t0 = t1 = log.init_timer()
@@ -254,18 +259,101 @@ def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
 
     e_os, e_ss, gh, p_occ, p_vir = pair_loop(
         cderi, mo_energy[act], mo_energy[vir], mp.c_os, mp.c_ss)
-    cderi = None
     t1 = log.timer('DF-MP2 densities: pair loop', *t1)
     result = {'e_os': e_os, 'e_ss': e_ss, 'p_occ': p_occ, 'p_vir': p_vir}
+    if not (with_y or with_gamma):
+        return result
 
+    gam = solve_metric_transpose(j2c_decomp, gh)
+    gh = None
+    if with_gamma:
+        # (Gamma^T B) L^-1 needs one triangular solve of size naux
+        naux = gam.shape[2]
+        gamma = gam.reshape(-1, naux).T.dot(cderi.reshape(-1, naux))
+        gamma = solve_metric_transpose(j2c_decomp, gamma)
+        result['gamma'] = (gamma + gamma.T) * .5
+    cderi = None
+    gam, batch_size = sort_gamma(intopt, gam, log)
+    if with_gamma:
+        result['gam'] = gam
+        result['aux_batch_size'] = batch_size
     if with_y:
-        gam = solve_metric_transpose(j2c_decomp, gh)
-        gh = None
-        gam, batch_size = sort_gamma(intopt, gam, log)
         result['y_occ'], result['y_vir'] = get_y(intopt, mo_coeff, act, vir, gam, batch_size, log)
         t1 = log.timer('DF-MP2 densities: Y', *t1)
     log.timer('DF-MP2 densities', *t0)
     return result
+
+
+def relaxed_densities(mp, inter, max_cycle=50, tol=1e-8, verbose=None):
+    '''Relaxed PT2 density P and energy-weighted density W, MO basis, without
+    the reference parts.
+
+    The frozen-active block is P_Ii = -Y_Ii / (2 (e_I - e_i)); the
+    virtual-occupied block solves the Z-vector equations
+    (e_a - e_o) P_ao + 2 G[P_vo]_ao = -1/2 (Y_ao - Y_oa) - 2 G[P_fixed]_ao,
+    where G[D] is the response of the reference Fock matrix
+    (mf.gen_response).
+
+    Args:
+        inter : the result of kernel(mp, with_y=True)
+    '''
+    log = logger.new_logger(mp, verbose)
+    mf = mp._scf
+    mo_coeff = cp.asarray(mp.mo_coeff)
+    mo_energy = cp.asarray(mp.mo_energy)
+    mo_occ = cp.asarray(mp.mo_occ)
+    masks = dfmp2_addons.mo_splitter_restricted(mp)
+    frz = np.where(masks[0])[0]
+    act = np.where(masks[1])[0]
+    vir = np.where(masks[2])[0]
+    occ = np.where(masks[0] | masks[1])[0]
+    nmo = mo_coeff.shape[1]
+    nocc = len(occ)
+    nvir = len(vir)
+    e = mo_energy
+
+    p = cp.zeros((nmo, nmo))
+    p[np.ix_(act, act)] = inter['p_occ']
+    p[np.ix_(vir, vir)] = inter['p_vir']
+    y = cp.zeros((nmo, nmo))
+    y[:,act] = inter['y_occ']
+    y[:,vir] = inter['y_vir']
+    if len(frz) > 0:
+        p_fa = -.5 * y[np.ix_(frz, act)] / (e[frz,None] - e[act])
+        p[np.ix_(frz, act)] = p_fa
+        p[np.ix_(act, frz)] = p_fa.T
+
+    vresp = mf.gen_response(singlet=None, hermi=1)
+    c_occ = mo_coeff[:,occ]
+    c_vir = mo_coeff[:,vir]
+    v_fixed = vresp(mo_coeff.dot(p).dot(mo_coeff.T))
+    h1 = .5 * (y[np.ix_(vir, occ)] - y[np.ix_(occ, vir)].T)
+    h1 += 2 * c_vir.T.dot(v_fixed).dot(c_occ)
+
+    def fvind(x):
+        dm = contract('pa,xai->xpi', c_vir, x.reshape(-1, nvir, nocc))
+        dm = contract('xpi,qi->xpq', dm, c_occ)
+        v = vresp(dm + dm.transpose(0,2,1))
+        v = contract('xpq,qi->xpi', v, c_occ)
+        return contract('pa,xpi->xai', c_vir, v) * 2
+    p_vo = cphf.solve(fvind, mo_energy, mo_occ, h1, max_cycle=max_cycle,
+                      tol=tol, verbose=log)[0]
+    p[np.ix_(vir, occ)] = p_vo
+    p[np.ix_(occ, vir)] = p_vo.T
+
+    v_rel = mo_coeff.T.dot(vresp(mo_coeff.dot(p).dot(mo_coeff.T))).dot(mo_coeff)
+    w = cp.zeros((nmo, nmo))
+    w[np.ix_(occ, occ)] = 2 * v_rel[np.ix_(occ, occ)]
+    for idx in (act, vir):
+        blk = np.ix_(idx, idx)
+        w[blk] += .25 * (y[blk] + y[blk].T) + .5 * (e[idx,None] + e[idx]) * p[blk]
+    w[np.ix_(vir, occ)] = .5 * y[np.ix_(occ, vir)].T + e[occ] * p_vo
+    w[np.ix_(occ, vir)] = w[np.ix_(vir, occ)].T
+    if len(frz) > 0:
+        w_fa = e[act] * p[np.ix_(frz, act)]
+        w[np.ix_(frz, act)] += w_fa
+        w[np.ix_(act, frz)] += w_fa.T
+    return p, w
 
 
 def make_rdm1(mp, relaxed=False, ao_repr=False):
@@ -273,18 +361,20 @@ def make_rdm1(mp, relaxed=False, ao_repr=False):
 
     The MO representation follows pyscf.mp.dfmp2_native.DFRMP2.make_rdm1.
     '''
-    if relaxed:
-        raise NotImplementedError('Relaxed DF-MP2 density')
     masks = dfmp2_addons.mo_splitter_restricted(mp)
     occ = np.where(masks[0] | masks[1])[0]
     act = np.where(masks[1])[0]
     vir = np.where(masks[2])[0]
-    inter = kernel(mp, with_y=False)
-    nmo = mp.mo_coeff.shape[1]
-    rdm1 = cp.zeros((nmo, nmo))
-    rdm1[occ,occ] = 2.
-    rdm1[act[:,None],act] += inter['p_occ']
-    rdm1[vir[:,None],vir] += inter['p_vir']
+    if relaxed:
+        inter = kernel(mp, with_y=True)
+        rdm1 = relaxed_densities(mp, inter)[0]
+    else:
+        inter = kernel(mp, with_y=False)
+        nmo = mp.mo_coeff.shape[1]
+        rdm1 = cp.zeros((nmo, nmo))
+        rdm1[np.ix_(act, act)] = inter['p_occ']
+        rdm1[np.ix_(vir, vir)] = inter['p_vir']
+    rdm1[occ,occ] += 2.
     if ao_repr:
         mo_coeff = cp.asarray(mp.mo_coeff)
         rdm1 = mo_coeff.dot(rdm1).dot(mo_coeff.T)

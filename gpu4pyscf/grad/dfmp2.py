@@ -1,0 +1,192 @@
+# Copyright 2026 The PySCF Developers. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+'''
+Analytic nuclear gradients of DF-MP2 (and SCS-MP2) on a restricted reference.
+
+The gradient of E_ref + c_os E_os + c_ss E_ss is the gradient of the
+reference plus
+
+    sum_A [Tr(P F^A) - 2 Tr(W S^A)]
+    + 4 sum Gamma^P_{mu nu} d(mu nu|P)/dA - 2 sum gamma_PQ d(P|Q)/dA
+
+with the relaxed density P and the energy-weighted density W of
+gpu4pyscf.mp.dfmp2_rdm.relaxed_densities and F^A the derivative of the
+reference Fock matrix at fixed orbitals.
+'''
+
+import numpy as np
+import cupy as cp
+from pyscf import __config__
+from gpu4pyscf.lib import logger
+from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, ndarray
+from gpu4pyscf.grad import rhf as rhf_grad
+from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt, int2c2e_ip1_per_atom
+from gpu4pyscf.df.grad.rhf import _int3c2e_ip1_per_atom
+from gpu4pyscf.mp import dfmp2_rdm, dfmp2_addons
+
+
+def get_grad_ns(intopt, mo_coeff, act, vir, gam, gamma, verbose=None):
+    '''Derivatives of the PT2 energy through the Coulomb integrals,
+
+        4 sum Gamma^P_{mu nu} d(mu nu|P) - 2 sum gamma_PQ d(P|Q),
+
+    with Gamma^P_{mu nu} = sum_ia C_{mu i} Gamma^P_ia C_{nu a}.
+
+    Args:
+        intopt : Int3c2eOpt of the AO and the auxiliary basis
+        act, vir : indices of the active occupied and the virtual orbitals
+        gam, gamma : the intermediates of dfmp2_rdm.kernel(with_gamma=True)
+
+    Returns:
+        An array of shape (natm, 3)
+    '''
+    mol = intopt.mol
+    auxmol = intopt.auxmol
+    log = logger.new_logger(mol, verbose)
+    t0 = log.init_timer()
+    nact, nvir, naux = gam.shape
+    mo_coeff = mol.apply_C_dot(cp.asarray(mo_coeff), axis=0)
+    c_act = cp.asarray(mo_coeff[:,act], order='C')
+    c_vir = cp.asarray(mo_coeff[:,vir], order='C')
+    nao = mo_coeff.shape[0]
+    pair_addresses = intopt.pair_and_diag_indices(cart=True, original_ao_order=False)[0]
+    i_addr, j_addr = divmod(pair_addresses, nao)
+    pair_addresses_t = j_addr * nao + i_addr
+    nao_pair = len(pair_addresses)
+    naux_cart = auxmol.nao
+
+    gam_cart = auxmol.apply_C_dot(gam.reshape(nact*nvir, naux), axis=1)
+    mem_avail = get_avail_mem() - gam_cart.nbytes
+    unit = 2 * nao_pair + nao * (nao + nact)
+    batch_size = max(1, min(naux_cart, int(mem_avail*.5 / (8*unit))))
+    aux_sorting = intopt.int3c2e_evaluator(
+        aux_batch_size=batch_size, reorder_aux=True, cart=True)[1]
+    gam_sorted = cp.empty_like(gam_cart)
+    gam_sorted[:,aux_sorting] = gam_cart
+    gam_cart = None
+    gam_sorted = gam_sorted.reshape(nact, nvir, naux_cart)
+    log.debug1('get_grad_ns: nao_pair=%d naux=%d batch_size=%d', nao_pair, naux_cart, batch_size)
+
+    buf = cp.empty(nao * batch_size * max(nao, nact))
+    def get_dm_block(p0, p1, out):
+        # D = 2 (Gamma + Gamma^T) for the symmetric density of _int3c2e_ip1_per_atom
+        dk = p1 - p0
+        tmp = contract('va,iaP->ivP', c_vir, gam_sorted[:,:,p0:p1],
+                       out=ndarray((nact, nao, dk), buffer=buf))
+        tmp = contract('ui,ivP->uvP', c_act, tmp, alpha=2.)
+        tmp = tmp.reshape(nao*nao, dk)
+        cp.take(tmp, pair_addresses, axis=0, out=out)
+        out += tmp[pair_addresses_t]
+    de_ao, de_aux = _int3c2e_ip1_per_atom(intopt, get_dm_block, batch_size)
+    gam_sorted = buf = None
+    t0 = log.timer_debug1('get_grad_ns: int3c2e_ip1', *t0)
+
+    de_2c = int2c2e_ip1_per_atom(auxmol, auxmol.apply_C_mat_CT(gamma))
+    t0 = log.timer_debug1('get_grad_ns: int2c2e_ip1', *t0)
+    return (de_ao + de_aux).get() - 4 * cp.asnumpy(de_2c)
+
+
+def grad_elec(mp_grad, verbose=None):
+    '''The PT2 part of the gradient, for all atoms'''
+    mp = mp_grad.base
+    mf = mp._scf
+    log = logger.new_logger(mp_grad, verbose)
+    t0 = t1 = log.init_timer()
+
+    inter = dfmp2_rdm.kernel(mp, with_y=True, with_gamma=True, verbose=log)
+    mp.e_corr_os = inter['e_os']
+    mp.e_corr_ss = inter['e_ss']
+    mp.e_corr = mp.c_os * mp.e_corr_os + mp.c_ss * mp.e_corr_ss
+    t1 = log.timer('DF-MP2 gradients: densities and Y', *t1)
+
+    masks = dfmp2_addons.mo_splitter_restricted(mp)
+    act = np.where(masks[1])[0]
+    vir = np.where(masks[2])[0]
+    intopt = Int3c2eOpt(mp.mol, mp.auxmol).build()
+    de = get_grad_ns(intopt, mp.mo_coeff, act, vir, inter.pop('gam'), inter.pop('gamma'), log)
+    t1 = log.timer('DF-MP2 gradients: Coulomb integral derivatives', *t1)
+
+    p, w = dfmp2_rdm.relaxed_densities(
+        mp, inter, mp_grad.cphf_max_cycle, mp_grad.cphf_conv_tol, log)
+    t1 = log.timer('DF-MP2 gradients: Z-vector', *t1)
+
+    mo_coeff = cp.asarray(mp.mo_coeff)
+    p_ao = mo_coeff.dot(p).dot(mo_coeff.T)
+    w_ao = mo_coeff.dot(w).dot(mo_coeff.T)
+    mf_grad = mf.nuc_grad_method()
+    de += cp.asnumpy(mf_grad._hcore_energy(p_ao, w_ao))
+    # Tr(P G^A[D0]) of the reference Fock matrix G[D] = J[D] - K[D]/2, from
+    # Q(D) = Tr(D G^A[D])/2: Tr(P G^A[D0]) = (Q(D0+P) - Q(D0-P)) / 2
+    dm0 = cp.asarray(mf.make_rdm1())
+    de += (mf_grad.jk_energy_per_atom(dm0 + p_ao, hermi=1) -
+           mf_grad.jk_energy_per_atom(dm0 - p_ao, hermi=1)) * .5
+    t1 = log.timer('DF-MP2 gradients: Fock and overlap derivatives', *t1)
+    log.timer('DF-MP2 gradients (PT2 part)', *t0)
+    return de
+
+
+class Gradients(rhf_grad.GradientsBase):
+    '''Nuclear gradients of DF-MP2 on an RHF reference.
+
+    The energy is e_hf + c_os * e_corr_os + c_ss * e_corr_ss of the DFMP2
+    object; frozen occupied orbitals are allowed.
+    '''
+
+    cphf_max_cycle = getattr(__config__, 'grad_dfmp2_Gradients_cphf_max_cycle', 50)
+    cphf_conv_tol = getattr(__config__, 'grad_dfmp2_Gradients_cphf_conv_tol', 1e-8)
+
+    _keys = {'cphf_max_cycle', 'cphf_conv_tol'}
+
+    def dump_flags(self, verbose=None):
+        log = logger.new_logger(self, verbose)
+        log.info('\n')
+        log.info('******** %s gradients for %s ********',
+                 self.base.__class__, self.base._scf.__class__)
+        log.info('c_os = %g, c_ss = %g', self.base.c_os, self.base.c_ss)
+        log.info('cphf_conv_tol = %g', self.cphf_conv_tol)
+        log.info('cphf_max_cycle = %d', self.cphf_max_cycle)
+        return self
+
+    grad_elec = grad_elec
+
+    def kernel(self, atmlst=None):
+        if atmlst is None:
+            atmlst = self.atmlst
+        else:
+            self.atmlst = atmlst
+        if self.verbose >= logger.WARN:
+            self.check_sanity()
+        if self.verbose >= logger.INFO:
+            self.dump_flags()
+
+        log = logger.new_logger(self)
+        t0 = log.init_timer()
+        mf_grad = self.base._scf.nuc_grad_method()
+        mf_grad.verbose = self.verbose
+        de = mf_grad.kernel() + self.grad_elec()
+        log.timer('DF-MP2 gradients', *t0)
+        if atmlst is not None:
+            de = de[list(atmlst)]
+        self.de = de
+        self._finalize()
+        return self.de
+
+    def check_sanity(self):
+        mf = self.base._scf
+        if not mf.istype('RHF') or mf.istype('KohnShamDFT'):
+            raise NotImplementedError('DF-MP2 gradients need an RHF reference')
+        return self
+
+Grad = Gradients

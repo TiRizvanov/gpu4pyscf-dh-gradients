@@ -222,5 +222,12 @@ class DFMP2(MP2Base):
     def make_rdm1_unrelaxed(self, ao_repr=False):
         return self.make_rdm1(relaxed=False, ao_repr=ao_repr)
 
+    def make_rdm1_relaxed(self, ao_repr=False):
+        return self.make_rdm1(relaxed=True, ao_repr=ao_repr)
+
+    def Gradients(self):
+        from gpu4pyscf.grad import dfmp2
+        return dfmp2.Gradients(self)
+
 
 DFRMP2 = DFMP2
