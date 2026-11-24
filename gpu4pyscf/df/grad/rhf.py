@@ -60,6 +60,98 @@ def _gen_metric_solver(int2c, decompose_j2c='CD', lindep=df.LINEAR_DEP_THR):
         return x.reshape(b.shape)
     return j2c_solver
 
+def _int3c2e_ip1_per_atom(int3c2e_opt, get_dm_block, batch_size,
+                          omega=None, lr_factor=None, sr_factor=None):
+    '''
+    First-order derivatives per atom of
+
+        E = sum_{P, mu, nu} D^P_{mu nu} (mu nu|P)
+
+    for a three-index density D that is symmetric in mu and nu.
+
+    Args:
+        get_dm_block :
+            get_dm_block(p0, p1, out) writes D for the auxiliary functions
+            p0:p1 into out, an array of shape (nao_pair, p1-p0). The rows are
+            the AO pairs of int3c2e_opt.pair_and_diag_indices(cart=True,
+            original_ao_order=False) in the sorted Cartesian basis
+            int3c2e_opt.mol. The auxiliary functions of int3c2e_opt.auxmol
+            are in the order of int3c2e_opt.int3c2e_evaluator(
+            aux_batch_size=batch_size, reorder_aux=True).
+        batch_size :
+            The maximum number of auxiliary functions in a block.
+
+    Returns:
+        The derivatives through the AO pairs and through the auxiliary
+        functions, two arrays of shape (natm, 3).
+    '''
+    mol = int3c2e_opt.mol
+    auxmol = int3c2e_opt.auxmol
+    nao = mol.nao
+    omega, lr_factor, sr_factor = _check_rsh_factors(mol, omega, lr_factor, sr_factor)
+
+    nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
+        short_range=omega<0, gout_width=54, deriv=(1,0,0))
+    gout_stride = cp.asarray(gout_stride, dtype=np.int32)
+    lmax = mol.uniq_l_ctr[:,0].max()
+    laux = auxmol.uniq_l_ctr[:,0].max()
+    shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
+
+    pair_batch_size = np.minimum(nsp_per_block[0]*4,
+                                 np.maximum(nsp_per_block[0]//4, 16))
+    bas_ij_idx, shl_pair_offsets = mol.aggregate_shl_pairs(
+        int3c2e_opt.bas_ij_cache, pair_batch_size)
+    ao_pair_loc = get_ao_pair_loc(mol.uniq_l_ctr[:,0], int3c2e_opt.bas_ij_cache)
+    nao_pair = int(ao_pair_loc[-1])
+    aux_loc = auxmol.ao_loc
+
+    l_ctr_aux_offsets = np.append(0, np.cumsum(auxmol.l_ctr_counts))
+    l_ctr_aux_offsets, uniq_l_ctr_aux = _split_l_ctr_pattern(
+        l_ctr_aux_offsets, auxmol.uniq_l_ctr, batch_size)
+    ksh_offsets_cpu = l_ctr_aux_offsets
+    ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+mol.nbas, dtype=np.int32)
+    aux_offsets = aux_loc[ksh_offsets_cpu]
+
+    int3c2e_envs = int3c2e_opt.int3c2e_envs
+    kern = libvhf_rys.sum_ejk_int3c2e_ip1
+    buf = cp.empty((nao_pair*batch_size))
+    ejk = cp.zeros((mol.natm, 3))
+    ejk_aux = cp.zeros((mol.natm, 3))
+    aux_splits = splits_by_blocksize(aux_offsets, batch_size)
+    for kbatch, kend in zip(aux_splits[:-1], aux_splits[1:]):
+        aux0 = aux_offsets[kbatch]
+        naux_in_batch = aux_offsets[kend] - aux0
+        compressed = ndarray((nao_pair, naux_in_batch), buffer=buf)
+        get_dm_block(aux0, aux0+naux_in_batch, compressed)
+        err = kern(
+            ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
+            ctypes.cast(ejk_aux.data.ptr, ctypes.c_void_p),
+            ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
+            lib.c_null_ptr(),
+            ctypes.c_int(1),
+            ctypes.c_double(omega),
+            ctypes.c_double(lr_factor),
+            ctypes.c_double(sr_factor),
+            ctypes.byref(int3c2e_envs),
+            ctypes.c_int(shm_size_max),
+            ctypes.c_int(len(shl_pair_offsets) - 1),
+            ctypes.c_int(kend-kbatch),
+            ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
+            ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
+            ctypes.cast(ksh_offsets_gpu[kbatch:].data.ptr, ctypes.c_void_p),
+            ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
+            ctypes.cast(ao_pair_loc.data.ptr, ctypes.c_void_p),
+            ctypes.c_int(aux0),
+            ctypes.c_int(nao), ctypes.c_int(nao_pair),
+            ctypes.c_int(naux_in_batch), ctypes.c_int(mol.natm),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+        if err != 0:
+            raise RuntimeError('int3c2e_ejk_ip1 failed')
+    # The kernel accumulates the derivatives of E/2
+    ejk *= 2
+    ejk_aux *= 2
+    return ejk, ejk_aux
+
 def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
                         auxbasis_response=True, verbose=None,
                         omega=None, lr_factor=None, sr_factor=None):
@@ -153,95 +245,39 @@ def _jk_energy_per_atom(int3c2e_opt, dm, j_factor=1, k_factor=1, hermi=0,
     if j_factor != 0:
         auxvec = dm_oo.trace(axis1=1, axis2=2)
 
-    # contract the derivatives and the pseudo DM/rho
-    nsp_per_block, gout_stride, shm_size = int3c2e_scheme(
-        short_range=omega<0, gout_width=54, deriv=(1,0,0))
-    gout_stride = cp.asarray(gout_stride, dtype=np.int32)
-    lmax = mol.uniq_l_ctr[:,0].max()
-    laux = auxmol.uniq_l_ctr[:,0].max()
-    shm_size_max = shm_size[:laux+1,:lmax+1,:lmax+1].max()
-
-    pair_batch_size = np.minimum(nsp_per_block[0]*4,
-                                 np.maximum(nsp_per_block[0]//4, 16))
-    bas_ij_idx, shl_pair_offsets = mol.aggregate_shl_pairs(
-        int3c2e_opt.bas_ij_cache, pair_batch_size)
-    ao_pair_loc = get_ao_pair_loc(mol.uniq_l_ctr[:,0], int3c2e_opt.bas_ij_cache)
-    aux_loc = auxmol.ao_loc
-
-    l_ctr_aux_offsets = np.append(0, np.cumsum(auxmol.l_ctr_counts))
-    l_ctr_aux_offsets, uniq_l_ctr_aux = _split_l_ctr_pattern(
-        l_ctr_aux_offsets, auxmol.uniq_l_ctr, batch_size)
-    # assert cp.array_equal(aux_sorting, argsort_aux(l_ctr_aux_offsets, uniq_l_ctr_aux))
-    ksh_offsets_cpu = l_ctr_aux_offsets
-    ksh_offsets_gpu = cp.asarray(ksh_offsets_cpu+mol.nbas, dtype=np.int32)
-    aux_offsets = aux_loc[ksh_offsets_cpu]
-    aux_batches = len(aux_offsets) - 1
-
     if j_factor != 0:
         dm = dm_factor_l.dot(dm_factor_r.T)
 
-    int3c2e_envs = int3c2e_opt.int3c2e_envs
-    kern = libvhf_rys.sum_ejk_int3c2e_ip1
-    aux0 = aux1 = 0
-    buf = cp.empty((nao_pair*batch_size))
+    # The pseudo DM/rho for the derivatives of the three-center integrals
     buf1 = cp.empty((blksize, nao, nao))
     # Only non-Hermitian densities reuse this buffer for an AO-sized transpose.
     buf2 = cp.empty((blksize, nocc if hermi == 1 else nao, nao))
-    ejk = cp.zeros((mol.natm, 3))
-    ejk_aux = cp.zeros((mol.natm, 3))
-    aux_splits = splits_by_blocksize(aux_offsets, batch_size)
-    for kbatch, kend in zip(aux_splits[:-1], aux_splits[1:]):
-        naux_in_batch = aux_offsets[kend] - aux_offsets[kbatch]
-        aux_ao_offset = aux_loc[ksh_offsets_cpu[kbatch]]
-        compressed = ndarray((nao_pair, naux_in_batch), buffer=buf)
-        for k0, k1 in lib.prange(0, naux_in_batch, blksize):
+    def get_dm_block(aux0, aux1, out):
+        for k0, k1 in lib.prange(aux0, aux1, blksize):
             dk = k1 - k0
-            aux0, aux1 = aux1, aux1 + dk
             dm_tensor = ndarray((nao,nao,dk), buffer=buf1)
             tmp = ndarray((nocc,nao,dk), buffer=buf2)
             beta = 0
             if j_factor != 0:
-                cp.multiply(dm[:,:,None], auxvec[aux0:aux1], out=dm_tensor)
+                cp.multiply(dm[:,:,None], auxvec[k0:k1], out=dm_tensor)
                 beta = j_factor
-            contract('rji,qj->iqr', dm_oo[aux0:aux1], dm_factor_l, out=tmp)
+            contract('rji,qj->iqr', dm_oo[k0:k1], dm_factor_l, out=tmp)
             contract('iqr,pi->pqr', tmp, dm_factor_r, -.5*k_factor, beta, out=dm_tensor)
-            if hermi == 1:
-                cp.take(dm_tensor.reshape(-1,dk), pair_addresses, axis=0,
-                        out=compressed[:,k0:k1])
-            else:
+            if hermi != 1:
                 dm_tensor1 = ndarray((nao,nao,dk), buffer=buf2)
                 dm_tensor1[:] = dm_tensor.transpose(1,0,2)
                 dm_tensor1[:] += dm_tensor
-                cp.take(dm_tensor1.reshape(-1,dk), pair_addresses, axis=0,
-                        out=compressed[:,k0:k1])
-        err = kern(
-            ctypes.cast(ejk.data.ptr, ctypes.c_void_p),
-            ctypes.cast(ejk_aux.data.ptr, ctypes.c_void_p),
-            ctypes.cast(compressed.data.ptr, ctypes.c_void_p),
-            lib.c_null_ptr(),
-            ctypes.c_int(1),
-            ctypes.c_double(omega),
-            ctypes.c_double(lr_factor),
-            ctypes.c_double(sr_factor),
-            ctypes.byref(int3c2e_envs),
-            ctypes.c_int(shm_size_max),
-            ctypes.c_int(len(shl_pair_offsets) - 1),
-            ctypes.c_int(kend-kbatch),
-            ctypes.cast(shl_pair_offsets.data.ptr, ctypes.c_void_p),
-            ctypes.cast(bas_ij_idx.data.ptr, ctypes.c_void_p),
-            ctypes.cast(ksh_offsets_gpu[kbatch:].data.ptr, ctypes.c_void_p),
-            ctypes.cast(gout_stride.data.ptr, ctypes.c_void_p),
-            ctypes.cast(ao_pair_loc.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(aux_ao_offset),
-            ctypes.c_int(nao), ctypes.c_int(nao_pair),
-            ctypes.c_int(naux_in_batch), ctypes.c_int(mol.natm),
-            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-        if err != 0:
-            raise RuntimeError('int3c2e_ejk_ip1 failed')
-    buf = buf1 = buf2 = compressed = dm_tensor = dm_tensor1 = tmp = None
-    if hermi == 1:
-        ejk *= 2
-        ejk_aux *= 2
+                dm_tensor = dm_tensor1
+            cp.take(dm_tensor.reshape(-1,dk), pair_addresses, axis=0,
+                    out=out[:,k0-aux0:k1-aux0])
+
+    ejk, ejk_aux = _int3c2e_ip1_per_atom(
+        int3c2e_opt, get_dm_block, batch_size, omega, lr_factor, sr_factor)
+    buf1 = buf2 = None
+    if hermi != 1:
+        # get_dm_block passed the density plus its transpose
+        ejk *= .5
+        ejk_aux *= .5
     t0 = log.timer_debug1('contract int3c2e_ejk_ip1', *t0)
 
     if auxbasis_response:

@@ -21,8 +21,8 @@ from pyscf.df.incore import aux_e2
 from gpu4pyscf.df import int3c2e_bdiv as int3c2e
 from gpu4pyscf.df.grad import rhf as df_rhf_grad
 from gpu4pyscf.df.grad import uhf as df_uhf_grad
-from gpu4pyscf.df.grad.rhf import _jk_energy_per_atom
-from gpu4pyscf.lib.cupy_helper import tag_array
+from gpu4pyscf.df.grad.rhf import _jk_energy_per_atom, _int3c2e_ip1_per_atom
+from gpu4pyscf.lib.cupy_helper import tag_array, contract
 
 atom = '''
 O       0.0000000000    -0.0000000000     0.1174000000
@@ -162,6 +162,30 @@ def _vs_cpu(mol, grid_response=False, tol=1e-9):
     ref = g_cpu.kernel()
     print('CPU - GPU:', abs(g_analy - ref).max())
     assert abs(g_analy - ref).max() < tol
+
+def _fd_per_atom(energy, mol, disp=1e-4):
+    '''Central finite differences of energy(coords) for every atom coordinate'''
+    coords = mol.atom_coords()
+    grad = np.empty_like(coords)
+    for i in range(mol.natm):
+        for x in range(3):
+            coords[i,x] += disp
+            e1 = energy(coords)
+            coords[i,x] -= 2*disp
+            e2 = energy(coords)
+            coords[i,x] += disp
+            grad[i,x] = (e1 - e2) / (2*disp)
+    return grad
+
+def _with_h_shell(auxmol, cart=False):
+    '''auxmol plus an h (l = 5) shell on the last atom'''
+    auxmol = auxmol.copy(deep=False)
+    auxmol.cart = cart
+    basis = dict(auxmol._basis)
+    last = auxmol.atom_symbol(auxmol.natm-1)
+    basis[last] = basis[last] + [[5, [1.1, 1.]]]
+    auxmol.basis = basis
+    return auxmol.build()
 
 class KnownValues(unittest.TestCase):
 
@@ -338,6 +362,72 @@ class KnownValues(unittest.TestCase):
             e1 = eval_jk(i, x, disp)
             e2 = eval_jk(i, x, -disp)
             assert abs((e1 - e2)/(2*disp)- ek[i,x]) < 2e-4
+
+    def test_int3c2e_ip1_per_atom(self):
+        # E = sum D^P_{mu nu} (mu nu|P) for a random D symmetric in mu nu,
+        # spherical and Cartesian AOs, f and g AOs, an h auxiliary shell
+        for cart in (False, True):
+            mol1 = mol.copy(deep=False)
+            mol1.cart = cart
+            mol1.build()
+            auxmol1 = _with_h_shell(auxmol, cart)
+            assert max(auxmol1._bas[:,1]) == 5
+            np.random.seed(5)
+            dm = np.random.rand(auxmol1.nao, mol1.nao, mol1.nao) - .5
+            dm = dm + dm.transpose(0,2,1)
+
+            opt = int3c2e.Int3c2eOpt(mol1, auxmol1).build()
+            c = opt.mol.ctr_coeff
+            c_aux = opt.auxmol.ctr_coeff
+            pair_addresses = opt.pair_and_diag_indices(
+                cart=True, original_ao_order=False)[0]
+            dm_sorted = contract('Pmn,um->Pun', cp.asarray(dm), c)
+            dm_sorted = contract('Pun,vn->Puv', dm_sorted, c)
+            dm_sorted = contract('Puv,QP->Quv', dm_sorted, c_aux)
+            dm_sorted = dm_sorted.reshape(len(c_aux), -1)[:,pair_addresses]
+
+            de = {}
+            for batch_size in (40, c_aux.shape[0]):
+                aux_sorting = opt.int3c2e_evaluator(
+                    aux_batch_size=batch_size, reorder_aux=True, cart=True)[1]
+                dm_pairs = cp.empty_like(dm_sorted)
+                dm_pairs[aux_sorting] = dm_sorted
+                dm_pairs = dm_pairs.T.copy()
+                def get_dm_block(p0, p1, out):
+                    out[:] = dm_pairs[:,p0:p1]
+                de[batch_size] = [x.get() for x in _int3c2e_ip1_per_atom(
+                    opt, get_dm_block, batch_size)]
+            de_ao, de_aux = de[40]
+            assert abs(de_ao - de[c_aux.shape[0]][0]).max() < 1e-11
+            assert abs(de_aux - de[c_aux.shape[0]][1]).max() < 1e-11
+            assert abs((de_ao + de_aux).sum(axis=0)).max() < 1e-12
+
+            def energy(mol_coords, aux_coords):
+                j3c = aux_e2(mol1.set_geom_(mol_coords, unit='Bohr', inplace=False),
+                             auxmol1.set_geom_(aux_coords, unit='Bohr', inplace=False))
+                return np.einsum('ijp,pij->', j3c, dm)
+            coords = mol1.atom_coords()
+            ref_ao = _fd_per_atom(lambda x: energy(x, coords), mol1)
+            ref_aux = _fd_per_atom(lambda x: energy(coords, x), mol1)
+            assert abs(de_ao - ref_ao).max() < 2e-6
+            assert abs(de_aux - ref_aux).max() < 2e-6
+
+    def test_int2c2e_ip1_per_atom(self):
+        # int2c2e_ip1_per_atom gives the derivatives of 1/2 sum D_PQ (P|Q)
+        auxmol1 = _with_h_shell(auxmol)
+        np.random.seed(6)
+        dm = np.random.rand(auxmol1.nao, auxmol1.nao) - .5
+        dm = dm + dm.T
+        sorted_auxmol = int3c2e.Int3c2eOpt(mol, auxmol1).build().auxmol
+        c_aux = sorted_auxmol.ctr_coeff
+        de = int3c2e.int2c2e_ip1_per_atom(sorted_auxmol, c_aux.dot(cp.asarray(dm)).dot(c_aux.T))
+        de = cp.asnumpy(de)
+        assert abs(de.sum(axis=0)).max() < 1e-12
+
+        def energy(coords):
+            j2c = auxmol1.set_geom_(coords, unit='Bohr', inplace=False).intor('int2c2e')
+            return .5 * np.einsum('pq,pq->', j2c, dm)
+        assert abs(de - _fd_per_atom(energy, auxmol1)).max() < 2e-7
 
     # issue 754
     def test_quasi_lindep_auxbasis(self):
