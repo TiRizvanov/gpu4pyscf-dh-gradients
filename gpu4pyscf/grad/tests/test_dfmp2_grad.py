@@ -93,6 +93,31 @@ class KnownValues(unittest.TestCase):
             assert abs(de.sum(axis=0)).max() < 1e-10
             assert _fd_error(de, mol1, 1, 1.2, 1/3) < 2e-7
 
+    def test_df_jk_pair(self):
+        # Tr(P G^A[D0]) of a density-fitted reference: the exchange-aware
+        # routine against the density-pair contractions of the TDDFT gradients
+        from gpu4pyscf.lib.cupy_helper import tag_array
+        from gpu4pyscf.gto.mole import SortedMole
+        from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt
+        from gpu4pyscf.df.grad import tdrhf as df_tdrhf_grad
+        from gpu4pyscf.grad import dfmp2 as dfmp2_grad
+        for cart in (False, True):
+            mol1 = mol.copy(deep=False)
+            mol1.cart = cart
+            mol1.build()
+            mf = scf.RHF(mol1).density_fit(auxbasis='def2-universal-jkfit').run()
+            np.random.seed(3)
+            nmo = mf.mo_coeff.shape[1]
+            p = np.random.rand(nmo, nmo) - .5
+            p_ao = mf.mo_coeff.dot(cp.asarray(p + p.T)).dot(mf.mo_coeff.T)
+            dm0 = tag_array(mf.make_rdm1(), mo_coeff=mf.mo_coeff, mo_occ=mf.mo_occ)
+            opt = Int3c2eOpt(SortedMole.from_mol(mol1, decontract=True), mf.with_df.auxmol).build()
+            for j_factor, k_factor in [(1., 1.), (0., .5)]:
+                ref = 2 * np.asarray(df_tdrhf_grad._jk_energies_per_atom(
+                    opt, [[p_ao, dm0]], [j_factor], [k_factor], sum_results=True))
+                de = dfmp2_grad._df_jk_pair_per_atom(mf, p_ao, j_factor, k_factor)
+                assert abs(de - ref).max() < 1e-10
+
     def test_grad_df_reference(self):
         mp = _make_mp(mol, 1, 1., 1., density_fit=True)
         g = mp.Gradients()
