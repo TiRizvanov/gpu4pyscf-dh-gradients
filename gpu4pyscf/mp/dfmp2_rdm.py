@@ -110,7 +110,45 @@ def solve_metric_transpose(j2c_decomp, cderi):
     raise ValueError(f'Unknown j2c decomposition tag: {j2c_decomp["tag"]}')
 
 
-def get_y(intopt, mo_coeff, act, vir, gam, verbose=None):
+def sort_gamma(intopt, gam, verbose=None):
+    '''Gamma with its auxiliary index in the sorted Cartesian basis of
+    intopt.auxmol, in the order of the batched three-center integrals.
+
+    The conversion runs over blocks of (i, a) rows, so besides gam it needs
+    one copy of Gamma, after which the caller can drop gam.
+
+    Returns:
+        gam_sorted (nact, nvir, naux_cart) and the auxiliary batch size that
+        defines its order, int3c2e_evaluator(aux_batch_size=batch_size,
+        reorder_aux=True); the batch size fits the loops of get_y and of
+        grad.dfmp2.get_grad_ns.
+    '''
+    mol = intopt.mol
+    auxmol = intopt.auxmol
+    log = logger.new_logger(mol, verbose)
+    t0 = log.init_timer()
+    nact, nvir, naux = gam.shape
+    nrow = nact * nvir
+    nao = mol.nao
+    naux_cart = auxmol.nao
+    nao_pair = len(intopt.pair_and_diag_indices(cart=True, original_ao_order=False)[0])
+    # Free memory once gam_sorted exists and gam is dropped, per auxiliary
+    # function of the batched loops
+    mem_avail = get_avail_mem() - 8 * nrow * naux_cart + gam.nbytes
+    unit = 2 * nao_pair + nao * (nao + nact)
+    batch_size = max(1, min(naux_cart, int(mem_avail*.5 / (8*unit))))
+    aux_sorting = intopt.int3c2e_evaluator(
+        aux_batch_size=batch_size, reorder_aux=True, cart=True)[1]
+    gam = gam.reshape(nrow, naux)
+    gam_sorted = cp.empty((nrow, naux_cart))
+    blksize = max(1, int(2e8 / (8 * (naux + naux_cart))))
+    for r0, r1 in lib.prange(0, nrow, blksize):
+        gam_sorted[r0:r1,aux_sorting] = auxmol.apply_C_dot(gam[r0:r1], axis=1)
+    log.timer_debug1('sort_gamma', *t0)
+    return gam_sorted.reshape(nact, nvir, naux_cart), batch_size
+
+
+def get_y(intopt, mo_coeff, act, vir, gam, batch_size, verbose=None):
     '''Orbital derivatives of the PT2 energy at fixed orbital energies.
 
     Y_pi = 4 sum_aP (pa|P) Gamma^P_ia and Y_pa = 4 sum_iP (pi|P) Gamma^P_ia,
@@ -119,16 +157,16 @@ def get_y(intopt, mo_coeff, act, vir, gam, verbose=None):
     Args:
         intopt : Int3c2eOpt of the AO and the auxiliary basis
         act, vir : indices of the active occupied and the virtual orbitals
-        gam : (nact, nvir, naux) array, Gamma^P_ia = sum_Q (L^-T)_PQ gh[i,a,Q]
+        gam, batch_size : Gamma^P_ia = sum_Q (L^-T)_PQ gh[i,a,Q] and its
+            auxiliary batch size from sort_gamma
 
     Returns:
         y_occ (nmo, nact) and y_vir (nmo, nvir)
     '''
     mol = intopt.mol
-    auxmol = intopt.auxmol
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
-    nact, nvir, naux = gam.shape
+    nact, nvir, naux_cart = gam.shape
     mo_coeff = mol.apply_C_dot(cp.asarray(mo_coeff), axis=0)
     c_act = cp.asarray(mo_coeff[:,act], order='C')
     c_vir = cp.asarray(mo_coeff[:,vir], order='C')
@@ -137,23 +175,10 @@ def get_y(intopt, mo_coeff, act, vir, gam, verbose=None):
     pair_addresses = intopt.pair_and_diag_indices(cart=True, original_ao_order=False)[0]
     i_addr, j_addr = divmod(pair_addresses, nao)
     nao_pair = len(pair_addresses)
-    naux_cart = auxmol.nao
-
-    # The auxiliary index of Gamma in the sorted Cartesian basis of the integrals
-    gam_cart = auxmol.apply_C_dot(gam.reshape(nact*nvir, naux), axis=1)
-    gam = None
-
-    mem_avail = get_avail_mem() - gam_cart.nbytes
-    unit = nao_pair + nao * (nao + nact)
-    batch_size = max(1, min(naux_cart, int(mem_avail*.5 / (8*unit))))
-    eval_j3c, aux_sorting, _, aux_offsets = intopt.int3c2e_evaluator(
+    eval_j3c, _, _, aux_offsets = intopt.int3c2e_evaluator(
         aux_batch_size=batch_size, reorder_aux=True, cart=True)
     batch_size = int((aux_offsets[1:] - aux_offsets[:-1]).max())
     log.debug1('get_y: nao_pair=%d naux=%d batch_size=%d', nao_pair, naux_cart, batch_size)
-    gam_sorted = cp.empty_like(gam_cart)
-    gam_sorted[:,aux_sorting] = gam_cart
-    gam_cart = None
-    gam_sorted = gam_sorted.reshape(nact, nvir, naux_cart)
 
     x = cp.zeros((nao, nact))
     z = cp.zeros((nao, nvir))
@@ -167,7 +192,7 @@ def get_y(intopt, mo_coeff, act, vir, gam, verbose=None):
         j3c = j3c_full[:,:,:dk]
         j3c[j_addr,i_addr] = j3c[i_addr,j_addr] = compressed
         j3c = cp.ascontiguousarray(j3c).reshape(nao, nao*dk)
-        gam_k = gam_sorted[:,:,p0:p1]
+        gam_k = gam[:,:,p0:p1]
         # X_mu,i = sum_nu,P (mu nu|P) g[nu,P,i] with g[nu,P,i] = sum_a C_nu,a Gamma^P_ia
         g = contract('va,iaP->vPi', c_vir, gam_k, out=ndarray((nao, dk, nact), buffer=buf1))
         x += j3c.dot(g.reshape(nao*dk, nact))
@@ -230,7 +255,8 @@ def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
     if with_y:
         gam = solve_metric_transpose(j2c_decomp, gh)
         gh = None
-        result['y_occ'], result['y_vir'] = get_y(intopt, mo_coeff, act, vir, gam, log)
+        gam, batch_size = sort_gamma(intopt, gam, log)
+        result['y_occ'], result['y_vir'] = get_y(intopt, mo_coeff, act, vir, gam, batch_size, log)
         t1 = log.timer('DF-MP2 densities: Y', *t1)
     log.timer('DF-MP2 densities', *t0)
     return result
