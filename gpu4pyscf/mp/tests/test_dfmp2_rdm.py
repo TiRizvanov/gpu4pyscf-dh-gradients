@@ -17,6 +17,7 @@ import numpy as np
 import cupy as cp
 import pyscf
 from pyscf.mp import dfmp2_native
+from gpu4pyscf.lib import multi_gpu
 from gpu4pyscf.mp import dfmp2, dfmp2_rdm
 
 atom = '''
@@ -142,6 +143,25 @@ class KnownValues(unittest.TestCase):
             assert abs(cp.asarray(out[2]) - ref[2]).max() < tol
             assert abs(out[3] - ref[3]).max() < 1e-12
             assert abs(out[4] - ref[4]).max() < 1e-12
+
+    @unittest.skipIf(multi_gpu.num_devices == 1, 'needs more than one GPU')
+    def test_multi_gpu_pair_loop(self):
+        # occupied orbitals split over the GPUs against one GPU for all of them
+        rng = np.random.default_rng(5)
+        nact, nvir, naux = 11, 23, 41
+        b = cp.asarray(rng.random((nact, nvir, naux)) * 1e-1)
+        e_act = np.sort(rng.random(nact)) - 1.5
+        e_vir = np.sort(rng.random(nvir)) + .2
+        for fp32 in (False, True):
+            gh_ref = cp.empty_like(b)
+            energy, p_occ, p_vir = dfmp2_rdm._pair_loop(
+                b, e_act, e_vir, 1.2, 1/3, fp32, None, 0, nact, gh_ref)
+            out = dfmp2_rdm.pair_loop(b, e_act, e_vir, 1.2, 1/3, fp32)
+            assert abs(out[0] - energy[0].get()) < 1e-12
+            assert abs(out[1] - energy[1].get()) < 1e-12
+            assert abs(out[2] - gh_ref).max() < 1e-12
+            assert abs(out[3] - p_occ).max() < 1e-12
+            assert abs(out[4] - p_vir).max() < 1e-12
 
     def test_force_outcore(self):
         mp = dfmp2.DFMP2(mf_sph.to_gpu(), frozen=1, auxbasis='def2-svp-ri')

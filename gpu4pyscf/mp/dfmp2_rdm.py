@@ -33,6 +33,8 @@ from pyscf import lib
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import load_library
 from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, ndarray
+from gpu4pyscf.lib import multi_gpu
+from gpu4pyscf.lib.memcpy import p2p_transfer
 from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt
 from gpu4pyscf.df.df_jk import _make_factorized_dm
 from gpu4pyscf.mp import dfmp2_addons
@@ -72,17 +74,66 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
         max_memory : GPU memory (bytes) for the blocks of host B, by default
             40 percent of the free memory
 
+    With several GPUs (gpu4pyscf.lib.multi_gpu.num_devices), each GPU takes a
+    contiguous range of i and a copy of B (or streams the host B itself); the
+    partial densities are summed on device 0.
+
     Returns:
         e_os, e_ss, gh, p_occ, p_vir: gh[i,a,Q] = sum_jb Tt_ij^ab B^Q_jb, on
         the device of cderi; p_occ and p_vir are the active-occupied and
         virtual blocks of the unrelaxed PT2 density.
     '''
     nact, nvir, naux = cderi.shape
+    e_act = cp.asnumpy(e_act)
+    e_vir = cp.asnumpy(e_vir)
+    on_host = isinstance(cderi, np.ndarray)
+    if on_host:
+        gh = cupyx.empty_pinned(cderi.shape)
+        if fp32:
+            cderi_32 = cupyx.empty_pinned(cderi.shape, dtype=np.float32)
+            cderi_32[:] = cderi
+            cderi = cderi_32
+    else:
+        gh = cp.empty_like(cderi)
+
+    ndev = multi_gpu.num_devices
+    if ndev == 1:
+        energy, p_occ, p_vir = _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32,
+                                          max_memory, 0, nact, gh)
+    else:
+        bounds = np.linspace(0, nact, ndev+1).round().astype(int)
+        cderi_dev = [cderi] * ndev if on_host else multi_gpu.array_broadcast(cderi)
+        def task():
+            dev = cp.cuda.Device().id
+            i0, i1 = bounds[dev], bounds[dev+1]
+            if on_host or dev == 0:
+                out = gh[i0:i1]
+            else:
+                out = cp.empty((i1-i0, nvir, naux))
+            return _pair_loop(cderi_dev[dev], e_act, e_vir, c_os, c_ss, fp32,
+                              max_memory, i0, i1, out) + (out,)
+        results = multi_gpu.run(task, non_blocking=True)
+        if not on_host:
+            for dev in range(1, ndev):
+                p2p_transfer(gh[bounds[dev]:bounds[dev+1]], results[dev][3])
+        energy, p_occ, p_vir = [multi_gpu.array_reduce([r[k] for r in results])
+                                for k in range(3)]
+    e_os, e_ss = energy.get()
+    return e_os, e_ss, gh, p_occ, p_vir
+
+
+def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
+    '''pair_loop for the occupied orbitals i0:i1 on the current GPU; gh
+    receives their rows. Returns the energy components and the partial
+    P_occ and P_vir.'''
+
+
+    nact, nvir, naux = cderi.shape
     on_host = isinstance(cderi, np.ndarray)
     dtype = np.float32 if fp32 else np.float64
+    e_act_cpu = e_act
     e_act = cp.asarray(e_act, dtype=np.float64)
     e_vir = cp.asarray(e_vir, dtype=np.float64)
-    e_act_cpu = e_act.get()
     t = cp.empty((nvir, nact, nvir))
     tt = cp.empty_like(t)
     t_2d = t.reshape(nvir, nact*nvir)
@@ -94,12 +145,7 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
     p_occ = cp.zeros((nvir, nact, nact))
 
     if on_host:
-        gh = cupyx.empty_pinned(cderi.shape)
-        if fp32:
-            cderi_host = cupyx.empty_pinned(cderi.shape, dtype=np.float32)
-            cderi_host[:] = cderi
-        else:
-            cderi_host = cderi
+        cderi_host = cderi
         if max_memory is None:
             max_memory = get_avail_mem() * .4
         isz = np.dtype(dtype).itemsize
@@ -118,7 +164,6 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
                 b.set(cderi_host[j0:j1], stream=copy_stream)
                 return b, copy_stream.record()
     else:
-        gh = cp.empty_like(cderi)
         b_dev = cderi.astype(np.float32) if fp32 else cderi
         nj = nact
         blocks = [(0, nact)]
@@ -131,14 +176,14 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
     gh_blk = cp.empty((nvir, naux), dtype=np.float32) if fp32 else None
 
     stream = cp.cuda.get_current_stream()
-    for i in range(nact):
+    for i in range(i0, i1):
         if on_host:
             b_i = cp.asarray(cderi_host[i])
             pending = upload(0, *blocks[0])
             gh_out = gh_i
         else:
             b_i = b_dev[i]
-            gh_out = gh[i]
+            gh_out = gh[i-i0]
         for k, (j0, j1) in enumerate(blocks):
             nb = j1 - j0
             if on_host:
@@ -177,12 +222,10 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
                 t[:,j0:j1] = t_k
                 tt[:,j0:j1] = tt_k
         if on_host:
-            gh_i.get(out=gh[i])
+            gh_i.get(out=gh[i-i0])
         cp.cublas.gemm('N', 'T', tt_2d, t_2d, out=p_vir, alpha=2., beta=1.)
         contract('ajb,alb->ajl', tt, t, alpha=-2., beta=1., out=p_occ)
-    p_occ = p_occ.sum(axis=0)
-    e_os, e_ss = energy.get()
-    return e_os, e_ss, gh, p_occ, p_vir
+    return energy, p_occ.sum(axis=0), p_vir
 
 
 def solve_metric_transpose(j2c_decomp, cderi):
