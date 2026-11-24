@@ -1,0 +1,254 @@
+# Copyright 2026 The PySCF Developers. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+'''
+Unrelaxed one-particle density of DF-MP2 and the orbital derivatives of the
+DF-MP2 energy for a restricted reference with frozen occupied orbitals.
+
+Notation: i, j active occupied, a, b virtual, p any orbital, mu, nu AOs,
+P, Q auxiliary functions. B^Q_ia = sum_P (L^-1)_QP (ia|P) with (P|Q) = L L^T,
+t_ij^ab = (ia|jb) / (e_i + e_j - e_a - e_b) and
+Tt_ij^ab = (c_os + c_ss) t_ij^ab - c_ss t_ij^ba. The energy is
+E = c_os E_os + c_ss E_ss with E_os = sum (ia|jb) t_ij^ab and
+E_ss = sum (ia|jb) (t_ij^ab - t_ij^ba).
+'''
+
+import ctypes
+import numpy as np
+import cupy as cp
+import cupyx.scipy.linalg
+from pyscf import lib
+from gpu4pyscf.lib import logger
+from gpu4pyscf.lib.utils import load_library
+from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem
+from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt
+from gpu4pyscf.mp import dfmp2_addons
+
+libmp = load_library('libmp')
+
+
+def _amplitudes(v, t, tt, energy, e_act, e_vir, e_i, c_os, c_ss):
+    nvir, nact = v.shape[:2]
+    err = libmp.dfmp2_amplitudes(
+        ctypes.cast(t.data.ptr, ctypes.c_void_p),
+        ctypes.cast(tt.data.ptr, ctypes.c_void_p),
+        ctypes.cast(energy.data.ptr, ctypes.c_void_p),
+        ctypes.cast(v.data.ptr, ctypes.c_void_p),
+        ctypes.cast(e_act.data.ptr, ctypes.c_void_p),
+        ctypes.cast(e_vir.data.ptr, ctypes.c_void_p),
+        ctypes.c_double(e_i), ctypes.c_int(nact), ctypes.c_int(nvir),
+        ctypes.c_double(c_os), ctypes.c_double(c_ss),
+        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err != 0:
+        raise RuntimeError('dfmp2_amplitudes failed')
+
+
+def pair_loop(cderi, e_act, e_vir, c_os, c_ss):
+    '''The O(N^5) loop over the active occupied orbitals.
+
+    Args:
+        cderi : (nact, nvir, naux) array, B^Q_ia
+        e_act, e_vir : orbital energies of the active occupied and the
+            virtual orbitals
+
+    Returns:
+        e_os, e_ss, gh, p_occ, p_vir: gh[i,a,Q] = sum_jb Tt_ij^ab B^Q_jb;
+        p_occ and p_vir are the active-occupied and virtual blocks of the
+        unrelaxed PT2 density.
+    '''
+    nact, nvir, naux = cderi.shape
+    e_act = cp.asarray(e_act, dtype=np.float64)
+    e_vir = cp.asarray(e_vir, dtype=np.float64)
+    e_act_cpu = e_act.get()
+    cderi_2d = cderi.reshape(nact*nvir, naux)
+    v = cp.empty((nvir, nact, nvir))
+    t = cp.empty_like(v)
+    tt = cp.empty_like(v)
+    v_2d = v.reshape(nvir, nact*nvir)
+    t_2d = t.reshape(nvir, nact*nvir)
+    tt_2d = tt.reshape(nvir, nact*nvir)
+    gh = cp.empty_like(cderi)
+    energy = cp.zeros(2)
+    p_vir = cp.zeros((nvir, nvir))
+    # Accumulating P_occ per virtual a, one batched product of nvir
+    # (nact x nvir) blocks per i, is faster than one product over (a, b).
+    p_occ = cp.zeros((nvir, nact, nact))
+    for i in range(nact):
+        cp.cublas.gemm('N', 'T', cderi[i], cderi_2d, out=v_2d)
+        _amplitudes(v, t, tt, energy, e_act, e_vir, e_act_cpu[i], c_os, c_ss)
+        cp.cublas.gemm('N', 'N', tt_2d, cderi_2d, out=gh[i])
+        cp.cublas.gemm('N', 'T', tt_2d, t_2d, out=p_vir, alpha=2., beta=1.)
+        contract('ajb,alb->ajl', tt, t, alpha=-2., beta=1., out=p_occ)
+    p_occ = p_occ.sum(axis=0)
+    e_os, e_ss = energy.get()
+    return e_os, e_ss, gh, p_occ, p_vir
+
+
+def solve_metric_transpose(j2c_decomp, cderi):
+    '''L^-T applied to the auxiliary index (the last one) of cderi, in place'''
+    shape = cderi.shape
+    naux = shape[-1]
+    if j2c_decomp['tag'] == 'cd':
+        out = cupyx.scipy.linalg.solve_triangular(
+            j2c_decomp['j2c_l'], cderi.reshape(-1, naux).T, trans='T', lower=True,
+            overwrite_b=True)
+        return out.T.reshape(shape)
+    elif j2c_decomp['tag'] == 'eig':
+        # j2c_l_inv is symmetric
+        return cp.matmul(cderi.reshape(-1, naux), j2c_decomp['j2c_l_inv']).reshape(shape)
+    raise ValueError(f'Unknown j2c decomposition tag: {j2c_decomp["tag"]}')
+
+
+def get_y(intopt, mo_coeff, act, vir, gam, verbose=None):
+    '''Orbital derivatives of the PT2 energy at fixed orbital energies.
+
+    Y_pi = 4 sum_aP (pa|P) Gamma^P_ia and Y_pa = 4 sum_iP (pi|P) Gamma^P_ia,
+    evaluated through the AO three-center integrals.
+
+    Args:
+        intopt : Int3c2eOpt of the AO and the auxiliary basis
+        act, vir : indices of the active occupied and the virtual orbitals
+        gam : (nact, nvir, naux) array, Gamma^P_ia = sum_Q (L^-T)_PQ gh[i,a,Q]
+
+    Returns:
+        y_occ (nmo, nact) and y_vir (nmo, nvir)
+    '''
+    mol = intopt.mol
+    auxmol = intopt.auxmol
+    log = logger.new_logger(mol, verbose)
+    t0 = log.init_timer()
+    nact, nvir, naux = gam.shape
+    mo_coeff = mol.apply_C_dot(cp.asarray(mo_coeff), axis=0)
+    c_act = cp.asarray(mo_coeff[:,act], order='C')
+    c_vir = cp.asarray(mo_coeff[:,vir], order='C')
+    nao = mo_coeff.shape[0]
+
+    pair_addresses = intopt.pair_and_diag_indices(cart=True, original_ao_order=False)[0]
+    i_addr, j_addr = divmod(pair_addresses, nao)
+    nao_pair = len(pair_addresses)
+    naux_cart = auxmol.nao
+
+    # The auxiliary index of Gamma in the sorted Cartesian basis of the integrals
+    gam_cart = auxmol.apply_C_dot(gam.reshape(nact*nvir, naux), axis=1)
+    gam = None
+
+    mem_avail = get_avail_mem() - gam_cart.nbytes
+    unit = nao_pair + nao * (nao + nact + nvir)
+    batch_size = max(1, min(naux_cart, int(mem_avail*.5 / (8*unit))))
+    eval_j3c, aux_sorting, _, aux_offsets = intopt.int3c2e_evaluator(
+        aux_batch_size=batch_size, reorder_aux=True, cart=True)
+    batch_size = int((aux_offsets[1:] - aux_offsets[:-1]).max())
+    log.debug1('get_y: nao_pair=%d naux=%d batch_size=%d', nao_pair, naux_cart, batch_size)
+    gam_sorted = cp.empty_like(gam_cart)
+    gam_sorted[:,aux_sorting] = gam_cart
+    gam_cart = None
+    gam_sorted = gam_sorted.reshape(nact, nvir, naux_cart)
+
+    x = cp.zeros((nao, nact))
+    z = cp.zeros((nao, nvir))
+    buf = cp.empty(nao_pair * batch_size)
+    j3c_full = cp.zeros((nao, nao, batch_size))
+    g_vir = cp.empty(nao * batch_size * nact)
+    g_act = cp.empty(nao * batch_size * nvir)
+    for kbatch in range(len(aux_offsets) - 1):
+        p0, p1 = aux_offsets[kbatch], aux_offsets[kbatch+1]
+        dk = p1 - p0
+        compressed = eval_j3c(aux_batch_id=kbatch, out=buf)
+        j3c = j3c_full[:,:,:dk]
+        j3c[j_addr,i_addr] = j3c[i_addr,j_addr] = compressed
+        j3c = cp.ascontiguousarray(j3c).reshape(nao, nao*dk)
+        gam_k = gam_sorted[:,:,p0:p1]
+        # g_vir[nu,P,i] = sum_a C_nu,a Gamma^P_ia, g_act[nu,P,a] = sum_i C_nu,i Gamma^P_ia
+        tmp = contract('va,iaP->vPi', c_vir, gam_k, out=g_vir[:nao*dk*nact].reshape(nao, dk, nact))
+        x += j3c.dot(tmp.reshape(nao*dk, nact))
+        tmp = contract('vi,iaP->vPa', c_act, gam_k, out=g_act[:nao*dk*nvir].reshape(nao, dk, nvir))
+        z += j3c.dot(tmp.reshape(nao*dk, nvir))
+    log.timer_debug1('get_y', *t0)
+    y_occ = mo_coeff.T.dot(x) * 4
+    y_vir = mo_coeff.T.dot(z) * 4
+    return y_occ, y_vir
+
+
+def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
+           with_y=True, verbose=None):
+    '''PT2 energy components, unrelaxed density blocks and, with with_y, the
+    orbital derivatives of the energy.
+
+    Returns:
+        A dict with e_os, e_ss, p_occ (nact, nact), p_vir (nvir, nvir) and,
+        with with_y, y_occ (nmo, nact) and y_vir (nmo, nvir).
+    '''
+    log = logger.new_logger(mp, verbose)
+    t0 = t1 = log.init_timer()
+    mol = mp.mol
+    if mo_energy is None:
+        mo_energy = mp.mo_energy
+    if mo_coeff is None:
+        mo_coeff = mp.mo_coeff
+    masks = dfmp2_addons.mo_splitter_restricted(mp, frozen_mask=frozen_mask, mo_occ=mo_occ)
+    if masks[3].any():
+        raise NotImplementedError('DF-MP2 densities with frozen virtual orbitals')
+    act = np.where(masks[1])[0]
+    vir = np.where(masks[2])[0]
+    mo_coeff = cp.asarray(mo_coeff)
+    mo_energy = cp.asarray(mo_energy)
+    nact = len(act)
+    nvir = len(vir)
+
+    intopt = Int3c2eOpt(mol, mp.auxmol).build()
+    j2c = dfmp2_addons.get_j2c_bdiv(intopt)
+    j2c_decomp = dfmp2_addons.get_j2c_decomp_gpu(mp, j2c, alg=mp.j2c_decomp_alg, log=log)
+    j2c = None
+    cderi = cp.empty((nact, nvir, mp.auxmol.nao_cart()))
+    cderi = dfmp2_addons.get_j3c_ovl_gpu_bdiv(
+        mp, intopt, [mo_coeff[:,act]], [mo_coeff[:,vir]], [cderi], log=log)[0]
+    cderi = dfmp2_addons.decompose_j3c_gpu(mp, j2c_decomp, [cderi], log=log)[0]
+    t1 = log.timer('DF-MP2 densities: B', *t1)
+
+    e_os, e_ss, gh, p_occ, p_vir = pair_loop(
+        cderi, mo_energy[act], mo_energy[vir], mp.c_os, mp.c_ss)
+    cderi = None
+    t1 = log.timer('DF-MP2 densities: pair loop', *t1)
+    result = {'e_os': e_os, 'e_ss': e_ss, 'p_occ': p_occ, 'p_vir': p_vir}
+
+    if with_y:
+        gam = solve_metric_transpose(j2c_decomp, gh)
+        gh = None
+        result['y_occ'], result['y_vir'] = get_y(intopt, mo_coeff, act, vir, gam, log)
+        t1 = log.timer('DF-MP2 densities: Y', *t1)
+    log.timer('DF-MP2 densities', *t0)
+    return result
+
+
+def make_rdm1(mp, relaxed=False, ao_repr=False):
+    '''DF-MP2 one-particle density matrix, the reference part included.
+
+    The MO representation follows pyscf.mp.dfmp2_native.DFRMP2.make_rdm1.
+    '''
+    if relaxed:
+        raise NotImplementedError('Relaxed DF-MP2 density')
+    masks = dfmp2_addons.mo_splitter_restricted(mp)
+    occ = np.where(masks[0] | masks[1])[0]
+    act = np.where(masks[1])[0]
+    vir = np.where(masks[2])[0]
+    inter = kernel(mp, with_y=False)
+    nmo = mp.mo_coeff.shape[1]
+    rdm1 = cp.zeros((nmo, nmo))
+    rdm1[occ,occ] = 2.
+    rdm1[act[:,None],act] += inter['p_occ']
+    rdm1[vir[:,None],vir] += inter['p_vir']
+    if ao_repr:
+        mo_coeff = cp.asarray(mp.mo_coeff)
+        rdm1 = mo_coeff.dot(rdm1).dot(mo_coeff.T)
+    return rdm1

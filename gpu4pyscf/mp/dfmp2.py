@@ -22,7 +22,7 @@ import pyscf.df.addons
 from pyscf import __config__
 from gpu4pyscf.lib import logger
 from gpu4pyscf.df import DF
-from gpu4pyscf.mp import dfmp2_addons, dfmp2_drivers
+from gpu4pyscf.mp import dfmp2_addons, dfmp2_drivers, dfmp2_rdm
 from gpu4pyscf.mp.mp2 import MP2Base
 
 
@@ -88,7 +88,7 @@ def kernel(
     # handle results
     e_corr_os = result['e_corr_os']
     e_corr_ss = result['e_corr_ss']
-    e_corr = e_corr_os + e_corr_ss
+    e_corr = mp.c_os * e_corr_os + mp.c_ss * e_corr_ss
 
     mp.e_corr_os = e_corr_os
     mp.e_corr_ss = e_corr_ss
@@ -130,6 +130,11 @@ class DFMP2(MP2Base):
         Cholesky decomposition is more efficient and costs less memory.
         - 'cd': Cholesky decomposition (default).
         - 'eig': eigenvalue decomposition.
+    c_os, c_ss : float
+        Scaling factors of the opposite-spin and same-spin components,
+        e_corr = c_os * e_corr_os + c_ss * e_corr_ss. 1 and 1 for MP2,
+        6/5 and 1/3 for SCS-MP2. They also define the energy that
+        ``make_rdm1`` and the gradients refer to.
     """
 
     mo_energy = None
@@ -141,6 +146,8 @@ class DFMP2(MP2Base):
     fp_type = dfmp2_addons.CONFIG_FP_TYPE
     j2c_decomp_alg = dfmp2_addons.CONFIG_J2C_DECOMP_ALG
     force_outcore = False  # placeholder for API compatibility (pyscf.mp.dfmp2.DFMP2 attribute)
+    c_os = 1.0
+    c_ss = 1.0
 
     _keys = {
         'mo_energy',
@@ -151,6 +158,8 @@ class DFMP2(MP2Base):
         'fp_type',
         'j2c_decomp_alg',
         'force_outcore',
+        'c_os',
+        'c_ss',
     }
 
     _kernel_impl = kernel
@@ -202,6 +211,16 @@ class DFMP2(MP2Base):
         log.timer(self.__class__.__name__, *t0)
         self._finalize()
         return self.e_corr, self.t2
+
+    def make_rdm1(self, relaxed=False, ao_repr=False):
+        '''DF-MP2 one-particle density matrix of the energy
+        e_hf + c_os * e_corr_os + c_ss * e_corr_ss, the reference part
+        included, in the MO basis unless ao_repr is set.
+        '''
+        return dfmp2_rdm.make_rdm1(self, relaxed, ao_repr)
+
+    def make_rdm1_unrelaxed(self, ao_repr=False):
+        return self.make_rdm1(relaxed=False, ao_repr=ao_repr)
 
 
 DFRMP2 = DFMP2
