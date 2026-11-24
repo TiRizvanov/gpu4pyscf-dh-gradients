@@ -46,3 +46,11 @@ dip = mf.dip_moment(dm=rdm1.get(), unit='Debye')
 ptobj.c_os, ptobj.c_ss = 6/5, 1/3
 g = ptobj.Gradients().kernel()
 print('SCS-MP2 total energy', ptobj.e_tot)
+
+# Large systems: fp_type='FP32' runs the two O(N^5) products of the pair loop
+# in single precision (the rest stays FP64), and force_outcore keeps the
+# three-index arrays in host memory, streamed through the GPU; it is chosen
+# automatically when they do not fit on the GPU.
+ptobj.fp_type = 'FP32'
+ptobj.force_outcore = True
+g = ptobj.Gradients().kernel()
