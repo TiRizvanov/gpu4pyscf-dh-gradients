@@ -305,7 +305,9 @@ def _veff_derivative(mp_grad, p_ao):
 
     if mf.istype('KohnShamDFT'):
         # <nabla mu|v_xc|nu> contracted with P, and the response of v_xc to the
-        # density change of the moving basis functions, int f_xc rho_P rho^A[D0]
+        # density change of the moving basis functions, int f_xc rho_P rho^A[D0].
+        # _contract_xc_kernel builds the f_xc term from 2 rho[dmvo] (a spin-
+        # adapted transition density of TDDFT), so dmvo = P/2 gives rho_P.
         f1, _, v1 = _contract_xc_kernel(mp_grad, mf.xc, p_ao * .5, None, True, False, True)[:3]
         de += rhf_grad.contract_h1e_dm(mol, v1[1:], p_ao, hermi=1)
         de += rhf_grad.contract_h1e_dm(mol, f1[1:], cp.asarray(mf.make_rdm1()), hermi=1)
