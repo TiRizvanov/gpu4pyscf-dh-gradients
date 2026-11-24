@@ -56,11 +56,12 @@ def _make_mp(mol, frozen, c_os, c_ss, density_fit=False, xc=None):
 # The molecule lies in the yz plane and H2 mirrors H1
 FD_COORDS = [(0, 1), (0, 2), (1, 1), (1, 2)]
 
-def _fd_error(de, mol, frozen, c_os, c_ss, density_fit=False, xc=None, disp=5e-4):
+def _fd_error(de, mol, frozen, c_os, c_ss, density_fit=False, xc=None, disp=5e-4,
+              fd_coords=FD_COORDS):
     '''Largest deviation of de from central finite differences of e_tot'''
     coords = mol.atom_coords()
     err = 0
-    for i, x in FD_COORDS:
+    for i, x in fd_coords:
         e = []
         for s in (disp, -disp):
             c1 = coords.copy()
@@ -71,6 +72,15 @@ def _fd_error(de, mol, frozen, c_os, c_ss, density_fit=False, xc=None, disp=5e-4
             e.append(mp.e_tot)
         err = np.maximum(err, abs((e[0] - e[1]) / (2*disp) - de[i,x]))
     return err
+
+def _check_double_hybrid(xc, c_os, c_ss, frozen, fd_coords=FD_COORDS):
+    mp = _make_mp(mol, frozen, c_os, c_ss, xc=xc)
+    g = mp.Gradients()
+    g.grid_response = True
+    g.cphf_conv_tol = 1e-10
+    de = g.kernel()
+    assert abs(de.sum(axis=0)).max() < 1e-7
+    assert _fd_error(de, mol, frozen, c_os, c_ss, xc=xc, fd_coords=fd_coords) < 2e-7
 
 class KnownValues(unittest.TestCase):
     def test_rdm1_relaxed(self):
@@ -148,19 +158,18 @@ class KnownValues(unittest.TestCase):
         assert _fd_error(de, mol, 1, 1., 1., density_fit=True) < 2e-7
 
     def test_grad_double_hybrid(self):
-        # B2PLYP, a DSD-type functional with PBE correlation, and a
-        # range-separated hybrid reference
-        for xc, c_os, c_ss, frozen in [
-                ('0.53*HF + 0.47*B88, 0.73*LYP', .27, .27, 1),
-                ('0.69*HF + 0.31*PBE, 0.44*PBE', .52, .23, None),
-                ('CAMB3LYP', .3, .1, 1)]:
-            mp = _make_mp(mol, frozen, c_os, c_ss, xc=xc)
-            g = mp.Gradients()
-            g.grid_response = True
-            g.cphf_conv_tol = 1e-10
-            de = g.kernel()
-            assert abs(de.sum(axis=0)).max() < 1e-7
-            assert _fd_error(de, mol, frozen, c_os, c_ss, xc=xc) < 2e-7
+        # B2PLYP
+        _check_double_hybrid('0.53*HF + 0.47*B88, 0.73*LYP', .27, .27, 1)
+
+    def test_grad_double_hybrid_rsh(self):
+        # a range-separated hybrid reference, finite differences on H1 only
+        _check_double_hybrid('CAMB3LYP', .3, .1, 1, FD_COORDS[2:])
+
+    def test_grad_double_hybrid_high_cost(self):
+        # a DSD-type functional with PBE correlation and no frozen core, and
+        # the range-separated reference on all coordinates
+        _check_double_hybrid('0.69*HF + 0.31*PBE, 0.44*PBE', .52, .23, None)
+        _check_double_hybrid('CAMB3LYP', .3, .1, 1)
 
 if __name__ == "__main__":
     print("Tests for DF-MP2 gradients")
