@@ -83,16 +83,23 @@ class KnownValues(unittest.TestCase):
         assert _fd_error(de, mol, None, 1., 1.) < 2e-7
 
     def test_grad_scs_frozen(self):
-        for cart in (False, True):
-            mol1 = mol.copy(deep=False)
-            mol1.cart = cart
-            mol1.build()
-            mp = _make_mp(mol1, 1, 1.2, 1/3)
-            g = mp.Gradients()
-            g.cphf_conv_tol = 1e-10
-            de = g.kernel()
-            assert abs(de.sum(axis=0)).max() < 1e-10
-            assert _fd_error(de, mol1, 1, 1.2, 1/3) < 2e-7
+        mp = _make_mp(mol, 1, 1.2, 1/3)
+        g = mp.Gradients()
+        g.cphf_conv_tol = 1e-10
+        de = g.kernel()
+        assert abs(de.sum(axis=0)).max() < 1e-10
+        assert _fd_error(de, mol, 1, 1.2, 1/3) < 2e-7
+
+    def test_grad_scs_frozen_cart_high_cost(self):
+        mol1 = mol.copy(deep=False)
+        mol1.cart = True
+        mol1.build()
+        mp = _make_mp(mol1, 1, 1.2, 1/3)
+        g = mp.Gradients()
+        g.cphf_conv_tol = 1e-10
+        de = g.kernel()
+        assert abs(de.sum(axis=0)).max() < 1e-10
+        assert _fd_error(de, mol1, 1, 1.2, 1/3) < 2e-7
 
     def test_df_jk_pair(self):
         # Tr(P G^A[D0]) of a density-fitted reference: the exchange-aware
