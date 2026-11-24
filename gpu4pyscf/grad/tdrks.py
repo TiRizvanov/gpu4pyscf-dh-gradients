@@ -376,7 +376,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None,
     else:
         raise NotImplementedError(f"td-rks for functional {xc_code}")
 
-    if (not td_grad.base.exclude_nlc) and mf.do_nlc():
+    if not getattr(td_grad.base, 'exclude_nlc', False) and mf.do_nlc():
         raise NotImplementedError("TDDFT gradient with NLC contribution is not supported yet. "
                                   "Please set exclude_nlc field of tdscf object to True, "
                                   "which will turn off NLC contribution in the whole TDDFT calculation.")

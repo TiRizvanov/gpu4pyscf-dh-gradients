@@ -231,3 +231,26 @@ class DFMP2(MP2Base):
 
 
 DFRMP2 = DFMP2
+
+
+class DoubleHybrid(DFMP2):
+    """Double-hybrid energy E_SCF + c_os * e_corr_os + c_ss * e_corr_ss.
+
+    The reference is an RKS (or RHF) object whose xc is the hybrid DFT part
+    of the double hybrid, e.g. ``xc='0.53*HF + 0.47*B88, 0.73*LYP'`` with
+    c_os = c_ss = 0.27 for B2PLYP; E_SCF (``e_hf``) is its energy.
+    Dispersion corrections are not included.
+    """
+
+    def __init__(self, mf, c_os, c_ss, frozen=None, mo_coeff=None, mo_occ=None, auxbasis=None):
+        super().__init__(mf, frozen=frozen, mo_coeff=mo_coeff, mo_occ=mo_occ, auxbasis=auxbasis)
+        self.c_os = c_os
+        self.c_ss = c_ss
+
+    def _finalize(self):
+        log = logger.new_logger(self)
+        log.note('E(%s) = %.15g  E_PT2 = %.15g',
+                 self.__class__.__name__, self.e_tot, self.e_corr)
+        log.info('E_corr(same-spin) = %.15g', self.e_corr_ss)
+        log.info('E_corr(oppo-spin) = %.15g', self.e_corr_os)
+        return self

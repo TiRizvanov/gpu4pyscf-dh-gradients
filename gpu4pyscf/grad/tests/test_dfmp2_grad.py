@@ -18,7 +18,7 @@ import cupy as cp
 import pyscf
 from pyscf import lib
 from pyscf.mp import dfmp2_native
-from gpu4pyscf import scf
+from gpu4pyscf import scf, dft
 from gpu4pyscf.mp import dfmp2
 
 atom = '''
@@ -36,20 +36,27 @@ def tearDownModule():
     mol.stdout.close()
     del mol
 
-def _make_mp(mol, frozen, c_os, c_ss, density_fit=False):
-    mf = scf.RHF(mol)
+def _make_mp(mol, frozen, c_os, c_ss, density_fit=False, xc=None):
+    if xc is None:
+        mf = scf.RHF(mol)
+    else:
+        mf = dft.RKS(mol, xc=xc)
+        mf.grids.level = 3
     if density_fit:
         mf = mf.density_fit(auxbasis='def2-universal-jkfit')
     mf.conv_tol = 1e-12
     mf.kernel()
-    mp = dfmp2.DFMP2(mf, frozen=frozen, auxbasis='def2-svp-ri')
-    mp.c_os, mp.c_ss = c_os, c_ss
+    if xc is None:
+        mp = dfmp2.DFMP2(mf, frozen=frozen, auxbasis='def2-svp-ri')
+        mp.c_os, mp.c_ss = c_os, c_ss
+    else:
+        mp = dfmp2.DoubleHybrid(mf, c_os, c_ss, frozen=frozen, auxbasis='def2-svp-ri')
     return mp
 
 # The molecule lies in the yz plane and H2 mirrors H1
 FD_COORDS = [(0, 1), (0, 2), (1, 1), (1, 2)]
 
-def _fd_error(de, mol, frozen, c_os, c_ss, density_fit=False, disp=5e-4):
+def _fd_error(de, mol, frozen, c_os, c_ss, density_fit=False, xc=None, disp=5e-4):
     '''Largest deviation of de from central finite differences of e_tot'''
     coords = mol.atom_coords()
     err = 0
@@ -59,7 +66,7 @@ def _fd_error(de, mol, frozen, c_os, c_ss, density_fit=False, disp=5e-4):
             c1 = coords.copy()
             c1[i,x] += s
             mol1 = mol.set_geom_(c1, unit='Bohr', inplace=False)
-            mp = _make_mp(mol1, frozen, c_os, c_ss, density_fit)
+            mp = _make_mp(mol1, frozen, c_os, c_ss, density_fit, xc)
             mp.kernel()
             e.append(mp.e_tot)
         err = np.maximum(err, abs((e[0] - e[1]) / (2*disp) - de[i,x]))
@@ -139,6 +146,21 @@ class KnownValues(unittest.TestCase):
         de = g.kernel()
         assert abs(de.sum(axis=0)).max() < 1e-10
         assert _fd_error(de, mol, 1, 1., 1., density_fit=True) < 2e-7
+
+    def test_grad_double_hybrid(self):
+        # B2PLYP, a DSD-type functional with PBE correlation, and a
+        # range-separated hybrid reference
+        for xc, c_os, c_ss, frozen in [
+                ('0.53*HF + 0.47*B88, 0.73*LYP', .27, .27, 1),
+                ('0.69*HF + 0.31*PBE, 0.44*PBE', .52, .23, None),
+                ('CAMB3LYP', .3, .1, 1)]:
+            mp = _make_mp(mol, frozen, c_os, c_ss, xc=xc)
+            g = mp.Gradients()
+            g.grid_response = True
+            g.cphf_conv_tol = 1e-10
+            de = g.kernel()
+            assert abs(de.sum(axis=0)).max() < 1e-7
+            assert _fd_error(de, mol, frozen, c_os, c_ss, xc=xc) < 2e-7
 
 if __name__ == "__main__":
     print("Tests for DF-MP2 gradients")

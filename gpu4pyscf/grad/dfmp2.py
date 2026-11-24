@@ -13,7 +13,8 @@
 # limitations under the License.
 
 '''
-Analytic nuclear gradients of DF-MP2 (and SCS-MP2) on a restricted reference.
+Analytic nuclear gradients of DF-MP2 and SCS-MP2 on an RHF reference and of
+double hybrids on an RKS reference.
 
 The gradient of E_ref + c_os E_os + c_ss E_ss is the gradient of the
 reference plus
@@ -36,6 +37,7 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, ndarray, tag_array
 from gpu4pyscf.grad import rhf as rhf_grad
 from gpu4pyscf.grad import tdrhf as tdrhf_grad
+from gpu4pyscf.grad.tdrks import _contract_xc_kernel
 from gpu4pyscf.df import df_jk
 from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt, int2c2e_ip1_per_atom, int2c2e
 from gpu4pyscf.df.grad.rhf import _int3c2e_ip1_per_atom, _gen_metric_solver
@@ -127,7 +129,7 @@ def grad_elec(mp_grad, verbose=None):
     w_ao = mo_coeff.dot(w).dot(mo_coeff.T)
     mf_grad = mf.nuc_grad_method()
     de += cp.asnumpy(mf_grad._hcore_energy(p_ao, w_ao))
-    de += _jk_pair_per_atom(mf, p_ao)
+    de += _veff_derivative(mp_grad, p_ao)
     t1 = log.timer('DF-MP2 gradients: Fock and overlap derivatives', *t1)
     log.timer('DF-MP2 gradients (PT2 part)', *t0)
     return de
@@ -276,17 +278,53 @@ def _df_jk_pair_per_atom(mf, p_ao, j_factor=1., k_factor=1., verbose=None):
     return de.get() + 2 * cp.asnumpy(de_2c)
 
 
-class Gradients(rhf_grad.GradientsBase):
-    '''Nuclear gradients of DF-MP2 on an RHF reference.
 
-    The energy is e_hf + c_os * e_corr_os + c_ss * e_corr_ss of the DFMP2
-    object; frozen occupied orbitals are allowed.
+def _veff_derivative(mp_grad, p_ao):
+    '''Tr(P V^A[D0]): the derivative of the two-electron part of the reference
+    Fock matrix at fixed orbitals, contracted with P'''
+    mf = mp_grad.base._scf
+    mol = mf.mol
+    jk_terms = [(1., 1., None)]
+    if mf.istype('KohnShamDFT'):
+        ni = mf._numint
+        omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
+        # The factors of grad.rks.energy_ee: exchange alpha erf(w r)/r +
+        # hyb erfc(w r)/r as full range plus a short-range (omega < 0) term
+        if not ni.libxc.is_hybrid_xc(mf.xc):
+            jk_terms = [(1., 0., None)]
+        elif omega == 0:
+            jk_terms = [(1., hyb, None)]
+        elif alpha == 0:
+            jk_terms = [(1., 0., None), (0., hyb, -omega)]
+        else:
+            jk_terms = [(1., alpha, None), (0., hyb - alpha, -omega)]
+    de = 0
+    for j_factor, k_factor, omega in jk_terms:
+        if j_factor != 0 or k_factor != 0:
+            de += _jk_pair_per_atom(mf, p_ao, j_factor, k_factor, omega)
+
+    if mf.istype('KohnShamDFT'):
+        # <nabla mu|v_xc|nu> contracted with P, and the response of v_xc to the
+        # density change of the moving basis functions, int f_xc rho_P rho^A[D0]
+        f1, _, v1 = _contract_xc_kernel(mp_grad, mf.xc, p_ao * .5, None, True, False, True)[:3]
+        de += rhf_grad.contract_h1e_dm(mol, v1[1:], p_ao, hermi=1)
+        de += rhf_grad.contract_h1e_dm(mol, f1[1:], cp.asarray(mf.make_rdm1()), hermi=1)
+    return de
+
+
+class Gradients(rhf_grad.GradientsBase):
+    '''Nuclear gradients of DF-MP2 on an RHF reference and of double hybrids
+    (DFMP2 or DoubleHybrid on an RKS reference).
+
+    The energy is e_tot of the DFMP2 or DoubleHybrid object; frozen occupied
+    orbitals are allowed. grid_response applies to the reference gradient.
     '''
 
     cphf_max_cycle = getattr(__config__, 'grad_dfmp2_Gradients_cphf_max_cycle', 50)
     cphf_conv_tol = getattr(__config__, 'grad_dfmp2_Gradients_cphf_conv_tol', 1e-8)
+    grid_response = False
 
-    _keys = {'cphf_max_cycle', 'cphf_conv_tol'}
+    _keys = {'cphf_max_cycle', 'cphf_conv_tol', 'grid_response'}
 
     def dump_flags(self, verbose=None):
         log = logger.new_logger(self, verbose)
@@ -314,6 +352,8 @@ class Gradients(rhf_grad.GradientsBase):
         t0 = log.init_timer()
         mf_grad = self.base._scf.nuc_grad_method()
         mf_grad.verbose = self.verbose
+        if hasattr(mf_grad, 'grid_response'):
+            mf_grad.grid_response = self.grid_response
         de = mf_grad.kernel() + self.grad_elec()
         log.timer('DF-MP2 gradients', *t0)
         if atmlst is not None:
@@ -327,8 +367,13 @@ class Gradients(rhf_grad.GradientsBase):
 
     def check_sanity(self):
         mf = self.base._scf
-        if not mf.istype('RHF') or mf.istype('ROHF') or mf.istype('KohnShamDFT'):
-            raise NotImplementedError('DF-MP2 gradients need an RHF reference')
+        if not mf.istype('RHF') or mf.istype('ROHF'):
+            raise NotImplementedError('DF-MP2 gradients need a closed-shell restricted reference')
+        if mf.istype('KohnShamDFT'):
+            if mf.do_nlc():
+                raise NotImplementedError('Double-hybrid gradients with NLC')
+            if mf._numint._xc_type(mf.xc) not in ('LDA', 'GGA'):
+                raise NotImplementedError('Double-hybrid gradients need an LDA or GGA functional')
         return self
 
 Grad = Gradients
