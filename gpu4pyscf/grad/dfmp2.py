@@ -109,6 +109,8 @@ def grad_elec(mp_grad, verbose=None):
     mp.e_corr_os = inter['e_os']
     mp.e_corr_ss = inter['e_ss']
     mp.e_corr = mp.c_os * mp.e_corr_os + mp.c_ss * mp.e_corr_ss
+    if mp.e_hf is None:
+        mp.e_hf = mp.get_e_hf()
     t1 = log.timer('DF-MP2 gradients: densities and Y', *t1)
 
     masks = dfmp2_addons.mo_splitter_restricted(mp)
