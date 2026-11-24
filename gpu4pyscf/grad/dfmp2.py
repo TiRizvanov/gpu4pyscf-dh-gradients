@@ -110,7 +110,8 @@ def grad_elec(mp_grad, verbose=None):
     log = logger.new_logger(mp_grad, verbose)
     t0 = t1 = log.init_timer()
 
-    inter = dfmp2_rdm.kernel(mp, with_y=True, with_gamma=True, verbose=log)
+    intopt = Int3c2eOpt(mp.mol, mp.auxmol).build()
+    inter = dfmp2_rdm.kernel(mp, with_y=True, with_gamma=True, intopt=intopt, verbose=log)
     mp.e_corr_os = inter['e_os']
     mp.e_corr_ss = inter['e_ss']
     mp.e_corr = mp.c_os * mp.e_corr_os + mp.c_ss * mp.e_corr_ss
@@ -121,7 +122,6 @@ def grad_elec(mp_grad, verbose=None):
     masks = dfmp2_addons.mo_splitter_restricted(mp)
     act = np.where(masks[1])[0]
     vir = np.where(masks[2])[0]
-    intopt = Int3c2eOpt(mp.mol, mp.auxmol).build()
     de = get_grad_ns(intopt, mp.mo_coeff, act, vir, inter.pop('gam'), inter.pop('gamma'), log)
     t1 = log.timer('DF-MP2 gradients: Coulomb integral derivatives', *t1)
 
