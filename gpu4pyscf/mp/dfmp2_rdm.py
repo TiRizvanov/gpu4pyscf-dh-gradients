@@ -33,6 +33,7 @@ from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.utils import load_library
 from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, ndarray
 from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt
+from gpu4pyscf.df.df_jk import _make_factorized_dm
 from gpu4pyscf.mp import dfmp2_addons
 from gpu4pyscf.scf import cphf
 
@@ -330,20 +331,22 @@ def relaxed_densities(mp, inter, max_cycle=50, tol=1e-8, verbose=None):
     h1 = .5 * (y[np.ix_(vir, occ)] - y[np.ix_(occ, vir)].T)
     h1 += 2 * c_vir.T.dot(v_fixed).dot(c_occ)
 
+    # The trial densities C_vir x C_occ^T + transpose have rank <= 2 nocc;
+    # their factors let density-fitted exchange work on the low rank.
     def fvind(x):
-        dm = contract('pa,xai->xpi', c_vir, x.reshape(-1, nvir, nocc))
-        dm = contract('xpi,qi->xpq', dm, c_occ)
-        v = vresp(dm + dm.transpose(0,2,1))
-        v = contract('xpq,qi->xpi', v, c_occ)
+        dm = _make_factorized_dm(contract('pa,xai->xpi', c_vir, x.reshape(-1, nvir, nocc)),
+                                 c_occ, symmetrize=1)
+        v = contract('xpq,qi->xpi', vresp(dm), c_occ)
         return contract('pa,xpi->xai', c_vir, v) * 2
     p_vo = cphf.solve(fvind, mo_energy, mo_occ, h1, max_cycle=max_cycle,
                       tol=tol, verbose=log)[0]
     p[np.ix_(vir, occ)] = p_vo
     p[np.ix_(occ, vir)] = p_vo.T
 
-    v_rel = mo_coeff.T.dot(vresp(mo_coeff.dot(p).dot(mo_coeff.T))).dot(mo_coeff)
+    # G[P] = G[P_fixed] + G[P_vo]; the second term again has rank <= 2 nocc
+    v_rel = v_fixed + vresp(_make_factorized_dm(c_vir.dot(p_vo), c_occ, symmetrize=1))
     w = cp.zeros((nmo, nmo))
-    w[np.ix_(occ, occ)] = 2 * v_rel[np.ix_(occ, occ)]
+    w[np.ix_(occ, occ)] = 2 * c_occ.T.dot(v_rel).dot(c_occ)
     for idx in (act, vir):
         blk = np.ix_(idx, idx)
         w[blk] += .25 * (y[blk] + y[blk].T) + .5 * (e[idx,None] + e[idx]) * p[blk]
