@@ -30,10 +30,15 @@ import numpy as np
 import cupy as cp
 from pyscf import __config__
 from gpu4pyscf.lib import logger
-from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, ndarray
+from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, ndarray, tag_array
 from gpu4pyscf.grad import rhf as rhf_grad
+from gpu4pyscf.grad import tdrhf as tdrhf_grad
+from gpu4pyscf.df import df_jk
 from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt, int2c2e_ip1_per_atom
 from gpu4pyscf.df.grad.rhf import _int3c2e_ip1_per_atom
+from gpu4pyscf.df.grad import tdrhf as df_tdrhf_grad
+from gpu4pyscf.gto.mole import SortedMole
+from gpu4pyscf.scf.jk import _VHFOpt
 from gpu4pyscf.mp import dfmp2_rdm, dfmp2_addons
 
 
@@ -129,14 +134,35 @@ def grad_elec(mp_grad, verbose=None):
     w_ao = mo_coeff.dot(w).dot(mo_coeff.T)
     mf_grad = mf.nuc_grad_method()
     de += cp.asnumpy(mf_grad._hcore_energy(p_ao, w_ao))
-    # Tr(P G^A[D0]) of the reference Fock matrix G[D] = J[D] - K[D]/2, from
-    # Q(D) = Tr(D G^A[D])/2: Tr(P G^A[D0]) = (Q(D0+P) - Q(D0-P)) / 2
-    dm0 = cp.asarray(mf.make_rdm1())
-    de += (mf_grad.jk_energy_per_atom(dm0 + p_ao, hermi=1) -
-           mf_grad.jk_energy_per_atom(dm0 - p_ao, hermi=1)) * .5
+    de += _jk_pair_per_atom(mf, p_ao)
     t1 = log.timer('DF-MP2 gradients: Fock and overlap derivatives', *t1)
     log.timer('DF-MP2 gradients (PT2 part)', *t0)
     return de
+
+
+def _jk_pair_per_atom(mf, p_ao, j_factor=1., k_factor=1., omega=None):
+    '''Tr(P G^A[D0]) for the two-electron operator G[D] = j_factor J[D] -
+    k_factor K[D] / 2 of the reference (direct or density fitted), K with
+    the range separation omega, through the density-pair contractions of the
+    TDDFT gradients. D0 enters through its occupied orbitals, so that
+    density-fitted exchange works on nocc columns.'''
+    mol = mf.mol
+    pairs = [[p_ao, tag_array(cp.asarray(mf.make_rdm1()), mo_coeff=mf.mo_coeff, mo_occ=mf.mo_occ)]]
+    if isinstance(mf, df_jk._DFHF):
+        auxmol = mf.with_df.auxmol
+        with mol.with_range_coulomb(omega), auxmol.with_range_coulomb(omega):
+            opt = Int3c2eOpt(SortedMole.from_mol(mol, decontract=True), auxmol).build()
+        de = df_tdrhf_grad._jk_energies_per_atom(
+            opt, pairs, [j_factor], [k_factor], sum_results=True, omega=omega)
+    else:
+        vhfopt = mf._opt_gpu.get(omega)
+        if vhfopt is None:
+            with mol.with_range_coulomb(omega):
+                vhfopt = mf._opt_gpu[omega] = _VHFOpt(mol, mf.direct_scf_tol).build()
+        de = tdrhf_grad._jk_energies_per_atom(
+            vhfopt, pairs, [j_factor], [k_factor], omega, sum_results=True)
+    # The pair contraction is the derivative of Tr(P G[D0]) / 2
+    return 2 * cp.asnumpy(de)
 
 
 class Gradients(rhf_grad.GradientsBase):
