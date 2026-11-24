@@ -24,6 +24,9 @@ reference plus
 with the relaxed density P and the energy-weighted density W of
 gpu4pyscf.mp.dfmp2_rdm.relaxed_densities and F^A the derivative of the
 reference Fock matrix at fixed orbitals.
+
+Reference: F. Weigend and M. Haser, Theor. Chem. Acc. 97, 331 (1997),
+doi:10.1007/s002140050269 (RI-MP2 first derivatives).
 '''
 
 import numpy as np
@@ -302,6 +305,9 @@ class Gradients(rhf_grad.GradientsBase):
         self.de = de
         self._finalize()
         return self.de
+
+    def as_scanner(self):
+        raise NotImplementedError('Gradient scanner of DF-MP2')
 
     def check_sanity(self):
         mf = self.base._scf
