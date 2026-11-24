@@ -123,6 +123,13 @@ class DFMP2(MP2Base):
         Please check bash environment variable ``CUPY_TF32`` when using 'FP32' option.
         - 'FP64': double precision (default).
         - 'FP32': single precision.
+        For ``make_rdm1`` and the gradients, 'FP32' runs only the two large
+        products of the pair loop, (ia|jb) and Tt B, in single precision;
+        amplitudes, densities and all other steps stay FP64.
+    force_outcore : bool
+        For ``make_rdm1`` and the gradients: keep B, Gh and Gamma in pinned
+        host memory and stream them through the GPU. Chosen automatically
+        when they do not fit on the GPU.
     j2c_decomp_alg : str
         Configurable option.
         Algorithm to use for the decomposition of the two-center Coulomb matrix in density fitting.
@@ -145,7 +152,7 @@ class DFMP2(MP2Base):
     with_t2 = dfmp2_addons.CONFIG_WITH_T2
     fp_type = dfmp2_addons.CONFIG_FP_TYPE
     j2c_decomp_alg = dfmp2_addons.CONFIG_J2C_DECOMP_ALG
-    force_outcore = False  # placeholder for API compatibility (pyscf.mp.dfmp2.DFMP2 attribute)
+    force_outcore = False  # make_rdm1 and the gradients keep B, Gh and Gamma in host memory
     c_os = 1.0
     c_ss = 1.0
 

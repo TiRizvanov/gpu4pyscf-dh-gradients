@@ -27,6 +27,7 @@ E_ss = sum (ia|jb) (t_ij^ab - t_ij^ba).
 import ctypes
 import numpy as np
 import cupy as cp
+import cupyx
 import cupyx.scipy.linalg
 from pyscf import lib
 from gpu4pyscf.lib import logger
@@ -40,56 +41,143 @@ from gpu4pyscf.scf import cphf
 libmp = load_library('libmp')
 
 
-def _amplitudes(v, t, tt, energy, e_act, e_vir, e_i, c_os, c_ss):
+def _amplitudes(v, t, tt, energy, e_act, e_vir, e_i, c_os, c_ss, tt32=None):
+    '''t, tt (and the FP32 copy tt32 of tt when v is FP32) of one occupied i'''
     nvir, nact = v.shape[:2]
-    err = libmp.dfmp2_amplitudes(
-        ctypes.cast(t.data.ptr, ctypes.c_void_p),
-        ctypes.cast(tt.data.ptr, ctypes.c_void_p),
-        ctypes.cast(energy.data.ptr, ctypes.c_void_p),
-        ctypes.cast(v.data.ptr, ctypes.c_void_p),
-        ctypes.cast(e_act.data.ptr, ctypes.c_void_p),
-        ctypes.cast(e_vir.data.ptr, ctypes.c_void_p),
-        ctypes.c_double(e_i), ctypes.c_int(nact), ctypes.c_int(nvir),
-        ctypes.c_double(c_os), ctypes.c_double(c_ss),
-        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    ptr = lambda a: ctypes.cast(a.data.ptr, ctypes.c_void_p)
+    args = (ptr(energy), ptr(v), ptr(e_act), ptr(e_vir),
+            ctypes.c_double(e_i), ctypes.c_int(nact), ctypes.c_int(nvir),
+            ctypes.c_double(c_os), ctypes.c_double(c_ss),
+            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if tt32 is None:
+        err = libmp.dfmp2_amplitudes(ptr(t), ptr(tt), *args)
+    else:
+        err = libmp.dfmp2_amplitudes_fp32(ptr(t), ptr(tt), ptr(tt32), *args)
     if err != 0:
         raise RuntimeError('dfmp2_amplitudes failed')
 
 
-def pair_loop(cderi, e_act, e_vir, c_os, c_ss):
+def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
     '''The O(N^5) loop over the active occupied orbitals.
 
     Args:
-        cderi : (nact, nvir, naux) array, B^Q_ia
+        cderi : (nact, nvir, naux) array, B^Q_ia, on the GPU or in (pinned)
+            host memory; host B is streamed through the GPU in blocks of
+            occupied j for every i, the next block uploaded while the current
+            one is used
         e_act, e_vir : orbital energies of the active occupied and the
             virtual orbitals
+        fp32 : the products (ia|jb) = B_i B_j^T and Tt B in FP32 on an FP32
+            copy of B; the amplitudes, densities and energies stay FP64
+        max_memory : GPU memory (bytes) for the blocks of host B, by default
+            40 percent of the free memory
 
     Returns:
-        e_os, e_ss, gh, p_occ, p_vir: gh[i,a,Q] = sum_jb Tt_ij^ab B^Q_jb;
-        p_occ and p_vir are the active-occupied and virtual blocks of the
-        unrelaxed PT2 density.
+        e_os, e_ss, gh, p_occ, p_vir: gh[i,a,Q] = sum_jb Tt_ij^ab B^Q_jb, on
+        the device of cderi; p_occ and p_vir are the active-occupied and
+        virtual blocks of the unrelaxed PT2 density.
     '''
     nact, nvir, naux = cderi.shape
+    on_host = isinstance(cderi, np.ndarray)
+    dtype = np.float32 if fp32 else np.float64
     e_act = cp.asarray(e_act, dtype=np.float64)
     e_vir = cp.asarray(e_vir, dtype=np.float64)
     e_act_cpu = e_act.get()
-    cderi_2d = cderi.reshape(nact*nvir, naux)
-    v = cp.empty((nvir, nact, nvir))
-    t = cp.empty_like(v)
-    tt = cp.empty_like(v)
-    v_2d = v.reshape(nvir, nact*nvir)
+    t = cp.empty((nvir, nact, nvir))
+    tt = cp.empty_like(t)
     t_2d = t.reshape(nvir, nact*nvir)
     tt_2d = tt.reshape(nvir, nact*nvir)
-    gh = cp.empty_like(cderi)
     energy = cp.zeros(2)
     p_vir = cp.zeros((nvir, nvir))
     # Accumulating P_occ per virtual a, one batched product of nvir
     # (nact x nvir) blocks per i, is faster than one product over (a, b).
     p_occ = cp.zeros((nvir, nact, nact))
+
+    if on_host:
+        gh = cupyx.empty_pinned(cderi.shape)
+        if fp32:
+            cderi_host = cupyx.empty_pinned(cderi.shape, dtype=np.float32)
+            cderi_host[:] = cderi
+        else:
+            cderi_host = cderi
+        if max_memory is None:
+            max_memory = get_avail_mem() * .4
+        isz = np.dtype(dtype).itemsize
+        # two B blocks, the (ia|jb) block and the FP64 t, Tt of the block
+        per_j = 2 * nvir * naux * isz + nvir * nvir * (isz + 16 + (4 if fp32 else 0))
+        nj = int(max(1, min(nact, max_memory // per_j)))
+        blocks = list(lib.prange(0, nact, nj))
+        b_buf = [cp.empty((nj, nvir, naux), dtype=dtype) for _ in range(2)]
+        copy_stream = cp.cuda.Stream(non_blocking=True)
+        done = [None, None]
+        def upload(k, j0, j1):
+            with copy_stream:
+                if done[k] is not None:
+                    copy_stream.wait_event(done[k])
+                b = b_buf[k][:j1-j0]
+                b.set(cderi_host[j0:j1], stream=copy_stream)
+                return b, copy_stream.record()
+    else:
+        gh = cp.empty_like(cderi)
+        b_dev = cderi.astype(np.float32) if fp32 else cderi
+        nj = nact
+        blocks = [(0, nact)]
+    v = cp.empty((nvir, nj, nvir), dtype=dtype)
+    if len(blocks) > 1:
+        t_blk = cp.empty((nvir, nj, nvir))
+        tt_blk = cp.empty_like(t_blk)
+    tt32 = cp.empty((nvir, nj, nvir), dtype=np.float32) if fp32 else None
+    gh_i = cp.empty((nvir, naux)) if on_host else None
+    gh_blk = cp.empty((nvir, naux), dtype=np.float32) if fp32 else None
+
+    stream = cp.cuda.get_current_stream()
     for i in range(nact):
-        cp.cublas.gemm('N', 'T', cderi[i], cderi_2d, out=v_2d)
-        _amplitudes(v, t, tt, energy, e_act, e_vir, e_act_cpu[i], c_os, c_ss)
-        cp.cublas.gemm('N', 'N', tt_2d, cderi_2d, out=gh[i])
+        if on_host:
+            b_i = cp.asarray(cderi_host[i])
+            pending = upload(0, *blocks[0])
+            gh_out = gh_i
+        else:
+            b_i = b_dev[i]
+            gh_out = gh[i]
+        for k, (j0, j1) in enumerate(blocks):
+            nb = j1 - j0
+            if on_host:
+                b_j, ready = pending
+                stream.wait_event(ready)
+                if k + 1 < len(blocks):
+                    pending = upload((k+1) % 2, *blocks[k+1])
+            else:
+                b_j = b_dev
+            b_j = b_j.reshape(nb*nvir, naux)
+            v_k = cp.ndarray((nvir, nb*nvir), dtype=dtype, memptr=v.data)
+            cp.cublas.gemm('N', 'T', b_i, b_j, out=v_k)
+            v_k = v_k.reshape(nvir, nb, nvir)
+            if len(blocks) > 1:
+                t_k = cp.ndarray((nvir, nb, nvir), memptr=t_blk.data)
+                tt_k = cp.ndarray((nvir, nb, nvir), memptr=tt_blk.data)
+            else:
+                t_k, tt_k = t, tt
+            tt32_k = None if tt32 is None else cp.ndarray(
+                (nvir, nb, nvir), dtype=np.float32, memptr=tt32.data)
+            _amplitudes(v_k, t_k, tt_k, energy, e_act[j0:j1], e_vir, e_act_cpu[i],
+                        c_os, c_ss, tt32_k)
+            if fp32:
+                cp.cublas.gemm('N', 'N', tt32_k.reshape(nvir, nb*nvir), b_j, out=gh_blk)
+                if k == 0:
+                    gh_out[:] = gh_blk
+                else:
+                    gh_out += gh_blk
+            else:
+                cp.cublas.gemm('N', 'N', tt_k.reshape(nvir, nb*nvir), b_j, out=gh_out,
+                               beta=0. if k == 0 else 1.)
+            if on_host:
+                # b_j may be overwritten by the next upload into this buffer
+                done[k % 2] = stream.record()
+            if len(blocks) > 1:
+                t[:,j0:j1] = t_k
+                tt[:,j0:j1] = tt_k
+        if on_host:
+            gh_i.get(out=gh[i])
         cp.cublas.gemm('N', 'T', tt_2d, t_2d, out=p_vir, alpha=2., beta=1.)
         contract('ajb,alb->ajl', tt, t, alpha=-2., beta=1., out=p_occ)
     p_occ = p_occ.sum(axis=0)
@@ -99,9 +187,15 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss):
 
 def solve_metric_transpose(j2c_decomp, cderi):
     '''L^-T applied to the auxiliary index (the last one) of cderi. Returns
-    the result; cderi may be overwritten'''
+    the result; cderi may be overwritten, a host array is processed on the
+    GPU in blocks of rows and overwritten'''
     shape = cderi.shape
     naux = shape[-1]
+    if isinstance(cderi, np.ndarray):
+        rows = cderi.reshape(-1, naux)
+        for r0, r1 in lib.prange(0, len(rows), _host_block_rows(naux)):
+            solve_metric_transpose(j2c_decomp, cp.asarray(rows[r0:r1])).get(out=rows[r0:r1])
+        return cderi
     if j2c_decomp['tag'] == 'cd':
         out = cupyx.scipy.linalg.solve_triangular(
             j2c_decomp['j2c_l'], cderi.reshape(-1, naux).T, trans='T', lower=True,
@@ -113,15 +207,37 @@ def solve_metric_transpose(j2c_decomp, cderi):
     raise ValueError(f'Unknown j2c decomposition tag: {j2c_decomp["tag"]}')
 
 
+def _host_block_rows(ncol, nbytes=4e8):
+    return max(1, int(nbytes / (8 * ncol)))
+
+
+def gamma_metric(j2c_decomp, gam, cderi):
+    '''gamma_PQ = sum_ia Gamma^P_ia (L^-T B)^Q_ia, formed as (Gamma^T B) L^-1
+    (one triangular solve of size naux) and symmetrized'''
+    naux = gam.shape[-1]
+    gam = gam.reshape(-1, naux)
+    cderi = cderi.reshape(-1, naux)
+    if isinstance(gam, np.ndarray):
+        gamma = cp.zeros((naux, naux))
+        for r0, r1 in lib.prange(0, len(gam), _host_block_rows(2*naux)):
+            gamma += cp.asarray(gam[r0:r1]).T.dot(cp.asarray(cderi[r0:r1]))
+    else:
+        gamma = gam.T.dot(cderi)
+    gamma = solve_metric_transpose(j2c_decomp, gamma)
+    return (gamma + gamma.T) * .5
+
+
 def sort_gamma(intopt, gam, verbose=None):
     '''Gamma with its auxiliary index in the sorted Cartesian basis of
     intopt.auxmol, in the order of the batched three-center integrals.
 
     The conversion runs over blocks of (i, a) rows, so besides gam it needs
-    one copy of Gamma, after which the caller can drop gam.
+    one copy of Gamma, after which the caller can drop gam. The result is
+    stored auxiliary-index first, on the device of gam (pinned memory for a
+    host gam), so that the batched loops read contiguous blocks.
 
     Returns:
-        gam_sorted (nact, nvir, naux_cart) and the auxiliary batch size that
+        gam_sorted (naux_cart, nact, nvir) and the auxiliary batch size that
         defines its order, int3c2e_evaluator(aux_batch_size=batch_size,
         reorder_aux=True); the batch size fits the loops of get_y and of
         grad.dfmp2.get_grad_ns.
@@ -135,10 +251,15 @@ def sort_gamma(intopt, gam, verbose=None):
     nao = mol.nao
     naux_cart = auxmol.nao
     nao_pair = len(intopt.pair_and_diag_indices(cart=True, original_ao_order=False)[0])
+    on_host = isinstance(gam, np.ndarray)
     # Free memory once gam_sorted exists and gam is dropped, per auxiliary
-    # function of the batched loops
-    mem_avail = get_avail_mem() - 8 * nrow * naux_cart + gam.nbytes
-    unit = 2 * nao_pair + nao * (nao + nact)
+    # function of the batched loops (which upload the blocks of a host Gamma)
+    if on_host:
+        mem_avail = get_avail_mem()
+        unit = 2 * nao_pair + nao * (nao + nact) + nrow
+    else:
+        mem_avail = get_avail_mem() - 8 * nrow * naux_cart + gam.nbytes
+        unit = 2 * nao_pair + nao * (nao + nact)
     # a batch holds at least one shell of the highest angular momentum, which
     # the integral evaluator never splits
     laux = auxmol.uniq_l_ctr[:,0].max()
@@ -146,12 +267,20 @@ def sort_gamma(intopt, gam, verbose=None):
     aux_sorting = intopt.int3c2e_evaluator(
         aux_batch_size=batch_size, reorder_aux=True, cart=True)[1]
     gam = gam.reshape(nrow, naux)
-    gam_sorted = cp.empty((nrow, naux_cart))
-    blksize = max(1, int(2e8 / (8 * (naux + naux_cart))))
-    for r0, r1 in lib.prange(0, nrow, blksize):
-        gam_sorted[r0:r1,aux_sorting] = auxmol.apply_C_dot(gam[r0:r1], axis=1)
+    if on_host:
+        gam_sorted = cupyx.empty_pinned((naux_cart, nrow))
+    else:
+        gam_sorted = cp.empty((naux_cart, nrow))
+    buf = cp.empty(_host_block_rows(naux + naux_cart, 2e8) * naux_cart)
+    for r0, r1 in lib.prange(0, nrow, _host_block_rows(naux + naux_cart, 2e8)):
+        blk = ndarray((naux_cart, r1-r0), buffer=buf)
+        blk[aux_sorting] = auxmol.apply_C_dot(cp.asarray(gam[r0:r1]), axis=1).T
+        if on_host:
+            gam_sorted[:,r0:r1] = blk.get()
+        else:
+            gam_sorted[:,r0:r1] = blk
     log.timer_debug1('sort_gamma', *t0)
-    return gam_sorted.reshape(nact, nvir, naux_cart), batch_size
+    return gam_sorted.reshape(naux_cart, nact, nvir), batch_size
 
 
 def get_y(intopt, mo_coeff, act, vir, gam, batch_size, verbose=None):
@@ -163,8 +292,8 @@ def get_y(intopt, mo_coeff, act, vir, gam, batch_size, verbose=None):
     Args:
         intopt : Int3c2eOpt of the AO and the auxiliary basis
         act, vir : indices of the active occupied and the virtual orbitals
-        gam, batch_size : Gamma^P_ia = sum_Q (L^-T)_PQ gh[i,a,Q] and its
-            auxiliary batch size from sort_gamma
+        gam, batch_size : Gamma^P_ia = sum_Q (L^-T)_PQ gh[i,a,Q] in the
+            layout of sort_gamma and its auxiliary batch size
 
     Returns:
         y_occ (nmo, nact) and y_vir (nmo, nvir)
@@ -172,7 +301,7 @@ def get_y(intopt, mo_coeff, act, vir, gam, batch_size, verbose=None):
     mol = intopt.mol
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
-    nact, nvir, naux_cart = gam.shape
+    naux_cart, nact, nvir = gam.shape
     mo_coeff = mol.apply_C_dot(cp.asarray(mo_coeff), axis=0)
     c_act = cp.asarray(mo_coeff[:,act], order='C')
     c_vir = cp.asarray(mo_coeff[:,vir], order='C')
@@ -198,15 +327,15 @@ def get_y(intopt, mo_coeff, act, vir, gam, batch_size, verbose=None):
         j3c = j3c_full[:,:,:dk]
         j3c[j_addr,i_addr] = j3c[i_addr,j_addr] = compressed
         j3c = cp.ascontiguousarray(j3c).reshape(nao, nao*dk)
-        gam_k = gam[:,:,p0:p1]
+        gam_k = cp.asarray(gam[p0:p1])
         # X_mu,i = sum_nu,P (mu nu|P) g[nu,P,i] with g[nu,P,i] = sum_a C_nu,a Gamma^P_ia
-        g = contract('va,iaP->vPi', c_vir, gam_k, out=ndarray((nao, dk, nact), buffer=buf1))
+        g = contract('va,Pia->vPi', c_vir, gam_k, out=ndarray((nao, dk, nact), buffer=buf1))
         x += j3c.dot(g.reshape(nao*dk, nact))
         # Z_mu,a = sum_i,P (mu i|P) Gamma^P_ia: the occupied index first keeps
         # the product with the pair index at nao^2 nact instead of nao^2 nvir
         h = contract('uvP,vi->uiP', j3c.reshape(nao, nao, dk), c_act,
                      out=ndarray((nao, nact, dk), buffer=buf1))
-        z += contract('uiP,iaP->ua', h, gam_k)
+        z += contract('uiP,Pia->ua', h, gam_k)
     log.timer_debug1('get_y', *t0)
     y_occ = mo_coeff.T.dot(x) * 4
     y_vir = mo_coeff.T.dot(z) * 4
@@ -252,14 +381,26 @@ def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
     j2c = dfmp2_addons.get_j2c_bdiv(intopt)
     j2c_decomp = dfmp2_addons.get_j2c_decomp_gpu(mp, j2c, alg=mp.j2c_decomp_alg, log=log)
     j2c = None
-    cderi = cp.empty((nact, nvir, mp.auxmol.nao_cart()))
+    naux_cart = mp.auxmol.nao_cart()
+    # B, Gh and Gamma in pinned host memory when the arrays of the in-core
+    # loop do not fit (or force_outcore is set)
+    fp32 = mp.fp_type in ('FP32', np.float32)
+    in_core_bytes = 8 * (2 * nact * nvir * naux_cart + nvir * nact * (3 * nvir + nact))
+    if fp32:
+        in_core_bytes += 4 * nact * nvir * naux_cart
+    on_host = mp.force_outcore or in_core_bytes > .8 * get_avail_mem()
+    if on_host:
+        log.debug('DF-MP2 densities: B, Gh and Gamma in host memory')
+        cderi = cupyx.empty_pinned((nact, nvir, naux_cart))
+    else:
+        cderi = cp.empty((nact, nvir, naux_cart))
     cderi = dfmp2_addons.get_j3c_ovl_gpu_bdiv(
         mp, intopt, [mo_coeff[:,act]], [mo_coeff[:,vir]], [cderi], log=log)[0]
     cderi = dfmp2_addons.decompose_j3c_gpu(mp, j2c_decomp, [cderi], log=log)[0]
     t1 = log.timer('DF-MP2 densities: B', *t1)
 
     e_os, e_ss, gh, p_occ, p_vir = pair_loop(
-        cderi, mo_energy[act], mo_energy[vir], mp.c_os, mp.c_ss)
+        cderi, mo_energy[act], mo_energy[vir], mp.c_os, mp.c_ss, fp32)
     t1 = log.timer('DF-MP2 densities: pair loop', *t1)
     result = {'e_os': e_os, 'e_ss': e_ss, 'p_occ': p_occ, 'p_vir': p_vir}
     if not (with_y or with_gamma):
@@ -268,11 +409,7 @@ def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
     gam = solve_metric_transpose(j2c_decomp, gh)
     gh = None
     if with_gamma:
-        # (Gamma^T B) L^-1 needs one triangular solve of size naux
-        naux = gam.shape[2]
-        gamma = gam.reshape(-1, naux).T.dot(cderi.reshape(-1, naux))
-        gamma = solve_metric_transpose(j2c_decomp, gamma)
-        result['gamma'] = (gamma + gamma.T) * .5
+        result['gamma'] = gamma_metric(j2c_decomp, gam, cderi)
     cderi = None
     gam, batch_size = sort_gamma(intopt, gam, log)
     if with_gamma:

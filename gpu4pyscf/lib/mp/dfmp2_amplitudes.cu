@@ -30,9 +30,12 @@
  * t[b,j,a] has the same denominator, so it comes from v[b,j,a]. A block
  * takes a TILE x TILE tile of (a, b) for one j and stages the transposed tile
  * in shared memory, so that all global reads and writes run along b.
+ * With an FP32 v (fp_type='FP32'), t and tt stay FP64 and tt32 receives an
+ * FP32 copy of tt for the FP32 product with B.
  */
+template <typename T>
 __global__
-static void _dfmp2_amplitudes(double *t, double *tt, double *energy, const double *v,
+static void _dfmp2_amplitudes(double *t, double *tt, float *tt32, double *energy, const T *v,
                               const double *e_act, const double *e_vir, double e_i,
                               int nact, int nvir, double c_os, double c_ss)
 {
@@ -66,8 +69,12 @@ static void _dfmp2_amplitudes(double *t, double *tt, double *energy, const doubl
             double d = e_ij - e_vir[a] - e_vir[b];
             double t_ab = v_ab / d;
             double t_ba = v_swap[col][r] / d;
+            double tt_ab = (c_os + c_ss) * t_ab - c_ss * t_ba;
             t[idx] = t_ab;
-            tt[idx] = (c_os + c_ss) * t_ab - c_ss * t_ba;
+            tt[idx] = tt_ab;
+            if (tt32 != NULL) {
+                tt32[idx] = (float)tt_ab;
+            }
             e_os += v_ab * t_ab;
             e_ss += v_ab * (t_ab - t_ba);
         }
@@ -89,21 +96,38 @@ static void _dfmp2_amplitudes(double *t, double *tt, double *energy, const doubl
     }
 }
 
-extern "C" {
-int dfmp2_amplitudes(double *t, double *tt, double *energy, const double *v,
-                     const double *e_act, const double *e_vir, double e_i,
-                     int nact, int nvir, double c_os, double c_ss, cudaStream_t stream)
+template <typename T>
+static int launch_amplitudes(double *t, double *tt, float *tt32, double *energy, const T *v,
+                             const double *e_act, const double *e_vir, double e_i,
+                             int nact, int nvir, double c_os, double c_ss, cudaStream_t stream)
 {
     int tiles = (nvir + TILE - 1) / TILE;
     auto blocks = make_grid(tiles, tiles, nact);
     auto threads = make_block(THREADS);
-    LAUNCH_KERNEL(_dfmp2_amplitudes, blocks, threads, 0, stream,
-                  t, tt, energy, v, e_act, e_vir, e_i, nact, nvir, c_os, c_ss);
+    LAUNCH_KERNEL(_dfmp2_amplitudes<T>, blocks, threads, 0, stream,
+                  t, tt, tt32, energy, v, e_act, e_vir, e_i, nact, nvir, c_os, c_ss);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in dfmp2_amplitudes: %s\n", cudaGetErrorString(err));
         return 1;
     }
     return 0;
+}
+
+extern "C" {
+int dfmp2_amplitudes(double *t, double *tt, double *energy, const double *v,
+                     const double *e_act, const double *e_vir, double e_i,
+                     int nact, int nvir, double c_os, double c_ss, cudaStream_t stream)
+{
+    return launch_amplitudes<double>(t, tt, NULL, energy, v, e_act, e_vir, e_i,
+                                     nact, nvir, c_os, c_ss, stream);
+}
+
+int dfmp2_amplitudes_fp32(double *t, double *tt, float *tt32, double *energy, const float *v,
+                          const double *e_act, const double *e_vir, double e_i,
+                          int nact, int nvir, double c_os, double c_ss, cudaStream_t stream)
+{
+    return launch_amplitudes<float>(t, tt, tt32, energy, v, e_act, e_vir, e_i,
+                                    nact, nvir, c_os, c_ss, stream);
 }
 }

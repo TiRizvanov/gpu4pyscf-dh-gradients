@@ -122,6 +122,37 @@ class KnownValues(unittest.TestCase):
         assert abs(mp.make_rdm1().get() - ref.make_rdm1()).max() < 1e-10
         mol.stdout.close()
 
+    def test_host_pair_loop(self):
+        # B in pinned host memory, streamed in blocks of j, against the GPU loop
+        import cupyx
+        rng = np.random.default_rng(4)
+        nact, nvir, naux = 9, 23, 41
+        b = cp.asarray(rng.random((nact, nvir, naux)) * 1e-1)
+        e_act = cp.asarray(np.sort(rng.random(nact)) - 1.5)
+        e_vir = cp.asarray(np.sort(rng.random(nvir)) + .2)
+        b_host = cupyx.empty_pinned(b.shape)
+        b_host[:] = b.get()
+        for fp32 in (False, True):
+            ref = dfmp2_rdm.pair_loop(b, e_act, e_vir, 1.2, 1/3, fp32)
+            # 4 blocks of j
+            out = dfmp2_rdm.pair_loop(b_host, e_act, e_vir, 1.2, 1/3, fp32,
+                                      max_memory=3*(2*nvir*naux*8 + nvir*nvir*28))
+            tol = 1e-6 if fp32 else 1e-12
+            assert abs(out[0] - ref[0]) < 1e-12 and abs(out[1] - ref[1]) < 1e-12
+            assert abs(cp.asarray(out[2]) - ref[2]).max() < tol
+            assert abs(out[3] - ref[3]).max() < 1e-12
+            assert abs(out[4] - ref[4]).max() < 1e-12
+
+    def test_force_outcore(self):
+        mp = dfmp2.DFMP2(mf_sph.to_gpu(), frozen=1, auxbasis='def2-svp-ri')
+        mp.c_os, mp.c_ss = 1.2, 1/3
+        ref = dfmp2_rdm.kernel(mp, with_gamma=True)
+        mp.force_outcore = True
+        inter = dfmp2_rdm.kernel(mp, with_gamma=True)
+        assert isinstance(inter['gam'], np.ndarray)
+        for key in ('p_occ', 'p_vir', 'y_occ', 'y_vir', 'gamma', 'gam'):
+            assert abs(cp.asnumpy(inter[key]) - cp.asnumpy(ref[key])).max() < 1e-12
+
 if __name__ == "__main__":
     print("Tests for the DF-MP2 unrelaxed density and orbital derivatives")
     unittest.main()

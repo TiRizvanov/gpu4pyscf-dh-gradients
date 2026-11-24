@@ -171,6 +171,16 @@ class KnownValues(unittest.TestCase):
         _check_double_hybrid('0.69*HF + 0.31*PBE, 0.44*PBE', .52, .23, None)
         _check_double_hybrid('CAMB3LYP', .3, .1, 1)
 
+    def test_grad_fp32(self):
+        # fp_type='FP32': only (ia|jb) and Tt B in single precision
+        mp = _make_mp(mol, 1, 1.2, 1/3)
+        de64 = mp.Gradients().kernel()
+        e64 = mp.e_corr
+        mp.fp_type = 'FP32'
+        de32 = mp.Gradients().kernel()
+        assert abs(mp.e_corr - e64) < 1e-7
+        assert abs(de32 - de64).max() < 1e-8
+
 if __name__ == "__main__":
     print("Tests for DF-MP2 gradients")
     unittest.main()

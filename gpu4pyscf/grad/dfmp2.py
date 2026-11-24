@@ -67,7 +67,7 @@ def get_grad_ns(intopt, mo_coeff, act, vir, gam, batch_size, gamma, verbose=None
     auxmol = intopt.auxmol
     log = logger.new_logger(mol, verbose)
     t0 = log.init_timer()
-    nact, nvir, naux_cart = gam.shape
+    naux_cart, nact, nvir = gam.shape
     mo_coeff = mol.apply_C_dot(cp.asarray(mo_coeff), axis=0)
     c_act = cp.asarray(mo_coeff[:,act], order='C')
     c_vir = cp.asarray(mo_coeff[:,vir], order='C')
@@ -82,7 +82,7 @@ def get_grad_ns(intopt, mo_coeff, act, vir, gam, batch_size, gamma, verbose=None
     def get_dm_block(p0, p1, out):
         # D = 2 (Gamma + Gamma^T) for the symmetric density of _int3c2e_ip1_per_atom
         dk = p1 - p0
-        tmp = contract('va,iaP->ivP', c_vir, gam[:,:,p0:p1],
+        tmp = contract('va,Pia->ivP', c_vir, cp.asarray(gam[p0:p1]),
                        out=ndarray((nact, nao, dk), buffer=buf))
         tmp = contract('ui,ivP->uvP', c_act, tmp, alpha=2.)
         tmp = tmp.reshape(nao*nao, dk)
