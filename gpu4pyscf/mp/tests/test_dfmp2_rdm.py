@@ -138,11 +138,13 @@ class KnownValues(unittest.TestCase):
             # 4 blocks of j
             out = dfmp2_rdm.pair_loop(b_host, e_act, e_vir, 1.2, 1/3, fp32,
                                       max_memory=3*(2*nvir*naux*8 + nvir*nvir*28))
+            # FP32: cuBLAS may pick another SGEMM for the shorter blocks of j
+            # (L40S and H200 move e_os by 5e-8 and 1e-7, V100 by nothing)
             tol = 1e-6 if fp32 else 1e-12
-            assert abs(out[0] - ref[0]) < 1e-12 and abs(out[1] - ref[1]) < 1e-12
+            assert abs(out[0] - ref[0]) < tol and abs(out[1] - ref[1]) < tol
             assert abs(cp.asarray(out[2]) - ref[2]).max() < tol
-            assert abs(out[3] - ref[3]).max() < 1e-12
-            assert abs(out[4] - ref[4]).max() < 1e-12
+            assert abs(out[3] - ref[3]).max() < tol
+            assert abs(out[4] - ref[4]).max() < tol
 
     @unittest.skipIf(multi_gpu.num_devices == 1, 'needs more than one GPU')
     def test_multi_gpu_pair_loop(self):
