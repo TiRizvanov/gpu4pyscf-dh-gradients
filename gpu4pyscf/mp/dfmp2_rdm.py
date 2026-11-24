@@ -136,7 +136,10 @@ def sort_gamma(intopt, gam, verbose=None):
     # function of the batched loops
     mem_avail = get_avail_mem() - 8 * nrow * naux_cart + gam.nbytes
     unit = 2 * nao_pair + nao * (nao + nact)
-    batch_size = max(1, min(naux_cart, int(mem_avail*.5 / (8*unit))))
+    # a batch holds at least one shell of the highest angular momentum, which
+    # the integral evaluator never splits
+    laux = auxmol.uniq_l_ctr[:,0].max()
+    batch_size = max((laux+1)*(laux+2)//2, min(naux_cart, int(mem_avail*.5 / (8*unit))))
     aux_sorting = intopt.int3c2e_evaluator(
         aux_batch_size=batch_size, reorder_aux=True, cart=True)[1]
     gam = gam.reshape(nrow, naux)
