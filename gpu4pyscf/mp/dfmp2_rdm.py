@@ -126,8 +126,6 @@ def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
     '''pair_loop for the occupied orbitals i0:i1 on the current GPU; gh
     receives their rows. Returns the energy components and the partial
     P_occ and P_vir.'''
-
-
     nact, nvir, naux = cderi.shape
     on_host = isinstance(cderi, np.ndarray)
     dtype = np.float32 if fp32 else np.float64
