@@ -228,6 +228,8 @@ def kernel(mp, mo_energy=None, mo_coeff=None, mo_occ=None, frozen_mask=None,
         mo_energy = mp.mo_energy
     if mo_coeff is None:
         mo_coeff = mp.mo_coeff
+    if mp._scf.istype('ROHF'):
+        raise NotImplementedError('DF-MP2 densities need a closed-shell RHF reference')
     masks = dfmp2_addons.mo_splitter_restricted(mp, frozen_mask=frozen_mask, mo_occ=mo_occ)
     if masks[3].any():
         raise NotImplementedError('DF-MP2 densities with frozen virtual orbitals')
