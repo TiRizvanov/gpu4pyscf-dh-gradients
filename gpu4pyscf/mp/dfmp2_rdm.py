@@ -142,6 +142,7 @@ def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
     # (nact x nvir) blocks per i, is faster than one product over (a, b).
     p_occ = cp.zeros((nvir, nact, nact))
 
+    stream = cp.cuda.get_current_stream()
     if on_host:
         cderi_host = cderi
         if max_memory is None:
@@ -153,14 +154,19 @@ def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
         blocks = list(lib.prange(0, nact, nj))
         b_buf = [cp.empty((nj, nvir, naux), dtype=dtype) for _ in range(2)]
         copy_stream = cp.cuda.Stream(non_blocking=True)
-        done = [None, None]
+        ready = cp.cuda.Event()
+        # Issue #1031: b_buf may reuse pool memory that the current stream
+        # still uses, so the first upload into a buffer waits for done too
+        done = [cp.cuda.Event(), cp.cuda.Event()]
+        for event in done:
+            event.record(stream)
         def upload(k, j0, j1):
             with copy_stream:
-                if done[k] is not None:
-                    copy_stream.wait_event(done[k])
+                copy_stream.wait_event(done[k])
                 b = b_buf[k][:j1-j0]
                 b.set(cderi_host[j0:j1], stream=copy_stream)
-                return b, copy_stream.record()
+                ready.record(copy_stream)
+                return b
     else:
         b_dev = cderi.astype(np.float32) if fp32 else cderi
         nj = nact
@@ -173,7 +179,6 @@ def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
     gh_i = cp.empty((nvir, naux)) if on_host else None
     gh_blk = cp.empty((nvir, naux), dtype=np.float32) if fp32 else None
 
-    stream = cp.cuda.get_current_stream()
     for i in range(i0, i1):
         if on_host:
             b_i = cp.asarray(cderi_host[i])
@@ -185,7 +190,7 @@ def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
         for k, (j0, j1) in enumerate(blocks):
             nb = j1 - j0
             if on_host:
-                b_j, ready = pending
+                b_j = pending
                 stream.wait_event(ready)
                 if k + 1 < len(blocks):
                     pending = upload((k+1) % 2, *blocks[k+1])
@@ -215,7 +220,7 @@ def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
                                beta=0. if k == 0 else 1.)
             if on_host:
                 # b_j may be overwritten by the next upload into this buffer
-                done[k % 2] = stream.record()
+                done[k % 2].record(stream)
             if len(blocks) > 1:
                 t[:,j0:j1] = t_k
                 tt[:,j0:j1] = tt_k
