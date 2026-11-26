@@ -257,6 +257,7 @@ def solve_metric_transpose(j2c_decomp, cderi):
 
 
 def _host_block_rows(ncol, nbytes=4e8):
+    '''Rows of ncol FP64 columns in a GPU block of about nbytes'''
     return max(1, int(nbytes / (8 * ncol)))
 
 
@@ -320,8 +321,9 @@ def sort_gamma(intopt, gam, verbose=None):
         gam_sorted = cupyx.empty_pinned((naux_cart, nrow))
     else:
         gam_sorted = cp.empty((naux_cart, nrow))
-    buf = cp.empty(_host_block_rows(naux + naux_cart, 2e8) * naux_cart)
-    for r0, r1 in lib.prange(0, nrow, _host_block_rows(naux + naux_cart, 2e8)):
+    blk_rows = min(nrow, _host_block_rows(naux + naux_cart, 2e8))
+    buf = cp.empty(blk_rows * naux_cart)
+    for r0, r1 in lib.prange(0, nrow, blk_rows):
         blk = ndarray((naux_cart, r1-r0), buffer=buf)
         blk[aux_sorting] = auxmol.apply_C_dot(cp.asarray(gam[r0:r1]), axis=1).T
         if on_host:
