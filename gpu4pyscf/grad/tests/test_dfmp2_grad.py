@@ -62,7 +62,7 @@ def _fd_error(de, mol, frozen, c_os, c_ss, density_fit=False, disp=5e-4):
             mp = _make_mp(mol1, frozen, c_os, c_ss, density_fit)
             mp.kernel()
             e.append(mp.e_tot)
-        err = max(err, abs((e[0] - e[1]) / (2*disp) - de[i,x]))
+        err = np.maximum(err, abs((e[0] - e[1]) / (2*disp) - de[i,x]))
     return err
 
 class KnownValues(unittest.TestCase):
