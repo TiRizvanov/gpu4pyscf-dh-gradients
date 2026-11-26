@@ -102,17 +102,21 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
                                           max_memory, 0, nact, gh)
     else:
         bounds = np.linspace(0, nact, ndev+1).round().astype(int)
-        cderi_dev = [cderi] * ndev if on_host else multi_gpu.array_broadcast(cderi)
         def task():
             dev = cp.cuda.Device().id
             i0, i1 = bounds[dev], bounds[dev+1]
             if on_host or dev == 0:
-                out = gh[i0:i1]
+                b, out = cderi, gh[i0:i1]
             else:
+                # each GPU copies B itself: multi_gpu.array_broadcast leaves
+                # devices out when num_devices is not a power of 2
+                b = p2p_transfer(cp.empty_like(cderi), cderi)
                 out = cp.empty((i1-i0, nvir, naux))
-            return _pair_loop(cderi_dev[dev], e_act, e_vir, c_os, c_ss, fp32,
+            return _pair_loop(b, e_act, e_vir, c_os, c_ss, fp32,
                               max_memory, i0, i1, out) + (out,)
         results = multi_gpu.run(task, non_blocking=True)
+        # run returns when the threads do, before their GPU work completes
+        multi_gpu.synchronize()
         if not on_host:
             for dev in range(1, ndev):
                 p2p_transfer(gh[bounds[dev]:bounds[dev+1]], results[dev][3])
