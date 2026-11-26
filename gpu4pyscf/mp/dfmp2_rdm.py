@@ -96,7 +96,8 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss):
 
 
 def solve_metric_transpose(j2c_decomp, cderi):
-    '''L^-T applied to the auxiliary index (the last one) of cderi, in place'''
+    '''L^-T applied to the auxiliary index (the last one) of cderi. Returns
+    the result; cderi may be overwritten'''
     shape = cderi.shape
     naux = shape[-1]
     if j2c_decomp['tag'] == 'cd':
