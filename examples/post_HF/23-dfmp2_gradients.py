@@ -37,7 +37,7 @@ ptobj = dfmp2.DFMP2(mf, frozen=1, auxbasis='def2-svp-ri')
 g = ptobj.Gradients().kernel()
 print('MP2 total energy', ptobj.e_tot)
 
-# The relaxed density (MO basis, reference part included) gives MP2 properties
+# The relaxed density (AO basis, reference part included) gives MP2 properties
 rdm1 = ptobj.make_rdm1(relaxed=True, ao_repr=True)
 dip = mf.dip_moment(dm=rdm1.get(), unit='Debye')
 
