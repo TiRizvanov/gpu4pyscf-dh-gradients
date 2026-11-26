@@ -15,6 +15,7 @@
 import unittest
 import numpy as np
 import cupy as cp
+import cupyx
 import pyscf
 from pyscf.mp import dfmp2_native
 from gpu4pyscf.lib import multi_gpu
@@ -125,7 +126,6 @@ class KnownValues(unittest.TestCase):
 
     def test_host_pair_loop(self):
         # B in pinned host memory, streamed in blocks of j, against the GPU loop
-        import cupyx
         rng = np.random.default_rng(4)
         nact, nvir, naux = 9, 23, 41
         b = cp.asarray(rng.random((nact, nvir, naux)) * 1e-1)
@@ -135,7 +135,7 @@ class KnownValues(unittest.TestCase):
         b_host[:] = b.get()
         for fp32 in (False, True):
             ref = dfmp2_rdm.pair_loop(b, e_act, e_vir, 1.2, 1/3, fp32)
-            # 4 blocks of j
+            # 3 blocks of j (3+3+3 in FP64, 4+4+1 in FP32): both upload buffers are reused
             out = dfmp2_rdm.pair_loop(b_host, e_act, e_vir, 1.2, 1/3, fp32,
                                       mem_avail=3*(2*nvir*naux*8 + nvir*nvir*28))
             # FP32: cuBLAS may pick another SGEMM for the shorter blocks of j
