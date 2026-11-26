@@ -59,7 +59,7 @@ def _amplitudes(v, t, tt, energy, e_act, e_vir, e_i, c_os, c_ss, tt32=None):
         raise RuntimeError('dfmp2_amplitudes failed')
 
 
-def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
+def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, mem_avail=None):
     '''The O(N^5) loop over the active occupied orbitals.
 
     Args:
@@ -71,8 +71,8 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
             virtual orbitals
         fp32 : the products (ia|jb) = B_i B_j^T and Tt B in FP32 on an FP32
             copy of B; the amplitudes, densities and energies stay FP64
-        max_memory : GPU memory (bytes) for the blocks of host B, by default
-            40 percent of the free memory
+        mem_avail : GPU memory in bytes for the blocks of host B, by default
+            40 percent of get_avail_mem()
 
     With several GPUs (gpu4pyscf.lib.multi_gpu.num_devices), each GPU takes a
     contiguous range of i and a copy of B (or streams the host B itself); the
@@ -99,7 +99,7 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
     ndev = multi_gpu.num_devices
     if ndev == 1:
         energy, p_occ, p_vir = _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32,
-                                          max_memory, 0, nact, gh)
+                                          mem_avail, 0, nact, gh)
     else:
         bounds = np.linspace(0, nact, ndev+1).round().astype(int)
         def task():
@@ -113,7 +113,7 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
                 b = p2p_transfer(cp.empty_like(cderi), cderi)
                 out = cp.empty((i1-i0, nvir, naux))
             return _pair_loop(b, e_act, e_vir, c_os, c_ss, fp32,
-                              max_memory, i0, i1, out) + (out,)
+                              mem_avail, i0, i1, out) + (out,)
         results = multi_gpu.run(task, non_blocking=True)
         # run returns when the threads do, before their GPU work completes
         multi_gpu.synchronize()
@@ -126,7 +126,7 @@ def pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32=False, max_memory=None):
     return e_os, e_ss, gh, p_occ, p_vir
 
 
-def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
+def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, mem_avail, i0, i1, gh):
     '''pair_loop for the occupied orbitals i0:i1 on the current GPU; gh
     receives their rows. Returns the energy components and the partial
     P_occ and P_vir.'''
@@ -149,12 +149,12 @@ def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
     stream = cp.cuda.get_current_stream()
     if on_host:
         cderi_host = cderi
-        if max_memory is None:
-            max_memory = get_avail_mem() * .4
+        if mem_avail is None:
+            mem_avail = get_avail_mem() * .4
         isz = np.dtype(dtype).itemsize
         # two B blocks, the (ia|jb) block and the FP64 t, Tt of the block
         per_j = 2 * nvir * naux * isz + nvir * nvir * (isz + 16 + (4 if fp32 else 0))
-        nj = int(max(1, min(nact, max_memory // per_j)))
+        nj = int(max(1, min(nact, mem_avail // per_j)))
         blocks = list(lib.prange(0, nact, nj))
         b_buf = [cp.empty((nj, nvir, naux), dtype=dtype) for _ in range(2)]
         copy_stream = cp.cuda.Stream(non_blocking=True)

@@ -137,7 +137,7 @@ class KnownValues(unittest.TestCase):
             ref = dfmp2_rdm.pair_loop(b, e_act, e_vir, 1.2, 1/3, fp32)
             # 4 blocks of j
             out = dfmp2_rdm.pair_loop(b_host, e_act, e_vir, 1.2, 1/3, fp32,
-                                      max_memory=3*(2*nvir*naux*8 + nvir*nvir*28))
+                                      mem_avail=3*(2*nvir*naux*8 + nvir*nvir*28))
             # FP32: cuBLAS may pick another SGEMM for the shorter blocks of j
             # (L40S and H200 move e_os by 5e-8 and 1e-7, V100 by nothing)
             tol = 1e-6 if fp32 else 1e-12
