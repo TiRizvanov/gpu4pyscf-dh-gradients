@@ -305,8 +305,8 @@ class Gradients(rhf_grad.GradientsBase):
             atmlst = self.atmlst
         else:
             self.atmlst = atmlst
-        if self.verbose >= logger.WARN:
-            self.check_sanity()
+        # check_sanity rejects the unsupported references, at any verbosity
+        self.check_sanity()
         if self.verbose >= logger.INFO:
             self.dump_flags()
 
@@ -327,7 +327,7 @@ class Gradients(rhf_grad.GradientsBase):
 
     def check_sanity(self):
         mf = self.base._scf
-        if not mf.istype('RHF') or mf.istype('KohnShamDFT'):
+        if not mf.istype('RHF') or mf.istype('ROHF') or mf.istype('KohnShamDFT'):
             raise NotImplementedError('DF-MP2 gradients need an RHF reference')
         return self
 
