@@ -201,16 +201,15 @@ def _pair_loop(cderi, e_act, e_vir, c_os, c_ss, fp32, max_memory, i0, i1, gh):
             else:
                 b_j = b_dev
             b_j = b_j.reshape(nb*nvir, naux)
-            v_k = cp.ndarray((nvir, nb*nvir), dtype=dtype, memptr=v.data)
+            v_k = ndarray((nvir, nb*nvir), dtype, buffer=v)
             cp.cublas.gemm('N', 'T', b_i, b_j, out=v_k)
             v_k = v_k.reshape(nvir, nb, nvir)
             if len(blocks) > 1:
-                t_k = cp.ndarray((nvir, nb, nvir), memptr=t_blk.data)
-                tt_k = cp.ndarray((nvir, nb, nvir), memptr=tt_blk.data)
+                t_k = ndarray((nvir, nb, nvir), buffer=t_blk)
+                tt_k = ndarray((nvir, nb, nvir), buffer=tt_blk)
             else:
                 t_k, tt_k = t, tt
-            tt32_k = None if tt32 is None else cp.ndarray(
-                (nvir, nb, nvir), dtype=np.float32, memptr=tt32.data)
+            tt32_k = None if tt32 is None else ndarray((nvir, nb, nvir), np.float32, buffer=tt32)
             _amplitudes(v_k, t_k, tt_k, energy, e_act[j0:j1], e_vir, e_act_cpu[i],
                         c_os, c_ss, tt32_k)
             if fp32:
