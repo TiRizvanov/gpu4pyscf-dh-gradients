@@ -61,7 +61,7 @@ def _check_y(mp, inter, pairs, eps=1e-4):
             c1 = c.copy()
             c1[:,q] += s * c[:,p]
             e.append(mp.kernel(mo_coeff=c1)[0])
-        err = max(err, abs((e[0] - e[1]) / (2*eps) - y[p,q]))
+        err = np.maximum(err, abs((e[0] - e[1]) / (2*eps) - y[p,q]))
     return err
 
 class KnownValues(unittest.TestCase):
