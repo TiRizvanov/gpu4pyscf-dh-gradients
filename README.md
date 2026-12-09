@@ -1,3 +1,45 @@
+# GPU4PySCF with DF-MP2 and double-hybrid analytic gradients
+
+This repository is [GPU4PySCF](https://github.com/pyscf/gpu4pyscf) (upstream master c9eea22a) with five
+stacked branches that add analytic nuclear gradients for DF-MP2, SCS-MP2 and double-hybrid density
+functionals such as B2PLYP, which GPU4PySCF does not have yet. A pull request to GPU4PySCF is in
+preparation. The GPU algorithms come from [dh_gpu](https://github.com/TiRizvanov/dh_gpu), a standalone
+CUDA implementation whose documents describe the design, the validation and the timings.
+
+| branch | adds |
+|---|---|
+| `pt2-grad-1-int3c2e-ip1` | the three-center derivative contraction of the DF J/K gradient as a function with a stated contract |
+| `pt2-grad-2-rdm1` | `make_rdm1(relaxed=False)`, the PT2 pair loop with a CUDA amplitude kernel, orbital derivatives of the energy |
+| `pt2-grad-3-rhf-gradients` | relaxed density (Z-vector) and `DFMP2.Gradients()` for direct and density-fitted RHF references |
+| `pt2-grad-4-double-hybrid` | `DoubleHybrid(mf, c_os, c_ss)` and its gradient on RKS references, range-separated hybrids included |
+| `pt2-grad-5-fp32-host-b` | `fp_type='FP32'` for the two O(N^5) products, host-memory three-index arrays for large systems, the pair loop over several GPUs |
+
+`main` is `pt2-grad-5-fp32-host-b` plus this section; the branches hold what the pull requests will contain.
+
+```python
+import pyscf
+from gpu4pyscf import dft
+from gpu4pyscf.mp import dfmp2
+
+mol = pyscf.M(atom='O 0 0 0.117; H -0.757 0 -0.470; H 0.757 0 -0.470', basis='def2-svp')
+mf = dft.RKS(mol, xc='0.53*HF + 0.47*B88, 0.73*LYP').density_fit()
+mf.kernel()
+dh = dfmp2.DoubleHybrid(mf, c_os=0.27, c_ss=0.27)  # B2PLYP
+dh.kernel()
+de = dh.Gradients().kernel()
+```
+
+Validation: central finite differences (3.5e-8 to 4.4e-8 hartree/bohr at a 5e-4 bohr step), a NumPy
+reference (intermediates within 8.9e-12, the complete gradient within 4.1e-8) and translational
+invariance, for MP2, SCS-MP2 and double hybrids with and without frozen core, in spherical and Cartesian
+basis sets up to f orbitals and h auxiliary functions. The complete B2PLYP gradient of 32 waters
+(96 atoms, SCF included) takes 52 s on a V100 and 9.5 s on an H200. Examples:
+`examples/post_HF/23-dfmp2_gradients.py` and `examples/post_HF/24-double_hybrid_gradients.py`.
+
+The GPU4PySCF README follows.
+
+---
+
 # GPU plugin for PySCF
 ![nightly](https://github.com/pyscf/gpu4pyscf/actions/workflows/nightly_build.yml/badge.svg)
 [![PyPI version](https://badge.fury.io/py/gpu4pyscf-cuda11x.svg)](https://badge.fury.io/py/gpu4pyscf-cuda11x)
